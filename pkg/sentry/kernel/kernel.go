@@ -656,7 +656,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.futexes = futex.NewManager()
 	k.netlinkPorts = port.New()
 	k.ptraceExceptions = make(map[*Task]*Task)
-	k.YAMAPtraceScope = atomicbitops.FromInt32(linux.YAMA_SCOPE_RELATIONAL)
+	k.YAMAPtraceScope = atomicbitops.FromInt32(linux.YAMA_SCOPE_DISABLED)
 	k.userCountersMap = make(map[auth.KUID]*UserCounters)
 	if args.MaxFDLimit == 0 {
 		args.MaxFDLimit = MaxFdLimit
