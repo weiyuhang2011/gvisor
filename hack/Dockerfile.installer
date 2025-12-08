@@ -1,0 +1,6 @@
+
+FROM mirrors.tencent.com/tlinux/tlinux3.2-minimal:v20220315
+WORKDIR /
+COPY hack/gvisor_config_containerd.py /
+RUN yum install -y python3 && pip3 install toml
+ENTRYPOINT ["/gvisor_config_containerd.py"]

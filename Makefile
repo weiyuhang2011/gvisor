@@ -1066,6 +1066,10 @@ else
 endif
 .PHONY: staged-binaries-check
 
+rpm:
+	@hack/make_rpm.sh
+.PHONY: rpm
+
 tag: ## Stages a release tag; the release pipeline publishes it once the artifacts are uploaded.
 	@tools/tag_release.sh "$(RELEASE_COMMIT)" "$(RELEASE_NAME)" "$(RELEASE_NOTES)"
 .PHONY: tag

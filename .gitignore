@@ -14,3 +14,5 @@
 # clangd compilation database
 /.cache/clangd
 /compile_commands.json
+
+hack/build/*
