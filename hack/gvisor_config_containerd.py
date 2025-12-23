@@ -24,6 +24,8 @@ SANDBOX_RUNTIME_CONFIG_CONTENT = """binary_name = "/usr/bin/runb"
   allow-flag-override = "true"
   net-raw = "true"
   allow-suid = "true"
+  file-access = "exclusive"
+  file-access-mounts = "exclusive"
 """
 
 runsc_runtimes = {
