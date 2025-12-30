@@ -20,7 +20,6 @@ CONFIG_SUFIX: str = ".old"
 SANDBOX_RUNTIME_CONFIG_CONTENT = """binary_name = "/usr/bin/runb"
 [runsc_config]
   platform = "systrap"
-  network = "host"
   allow-flag-override = "true"
   net-raw = "true"
   allow-suid = "true"
