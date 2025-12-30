@@ -155,8 +155,9 @@ const annotationMountPrefix = "dev.gvisor.spec.mount."
 
 func shouldValidateAnnotation(key string) bool {
 	const (
-		gvisorPrefix   = "dev.gvisor."
-		internalPrefix = "dev.gvisor.internal."
+		gvisorPrefix    = "dev.gvisor."
+		internalPrefix  = "dev.gvisor.internal."
+		cgroupParentKey = "dev.gvisor.spec.cgroup-parent"
 	)
 	// Only validate gVisor annotations.
 	if !strings.HasPrefix(key, gvisorPrefix) {
@@ -174,6 +175,11 @@ func shouldValidateAnnotation(key string) bool {
 	}
 	// The source of a mount can change during restore.
 	if strings.HasPrefix(key, annotationMountPrefix) && strings.HasSuffix(key, ".source") {
+		return false
+	}
+	// cgroup-parent contains Pod UID which changes on every Pod creation,
+	// so it must be skipped during restore validation.
+	if key == cgroupParentKey {
 		return false
 	}
 	// Flag annotations controlling debug logging can change. They don't impact
