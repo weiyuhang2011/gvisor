@@ -48,6 +48,43 @@ const (
 	maxSegmentsPerWake = 100
 )
 
+// isPrivateIPv4 checks if an IPv4 address is a private IP.
+// private ip is copied from tlinux kernel4
+func isPrivateIPv4(addr netip.Addr) bool {
+	// Only handle IPv4
+	if !addr.Is4() {
+		return false
+	}
+
+	// Get the 4-byte representation of the IPv4 address
+	ipv4 := addr.As4()
+	firstByte := ipv4[0]
+	secondByte := ipv4[1]
+
+	// Single first byte matches
+	switch firstByte {
+	case 9, 10, 11, 21, 22, 26, 28, 29, 30, 127:
+		return true
+	}
+
+	// 172.16.0.0/12 (172.16.0.0 - 172.31.255.255)
+	if firstByte == 172 && secondByte >= 16 && secondByte <= 31 {
+		return true
+	}
+
+	// 192.168.0.0/16 (192.168.0.0 - 192.168.255.255)
+	if firstByte == 192 && secondByte == 168 {
+		return true
+	}
+
+	// 100.64.0.0/10 (100.64.0.0 - 100.127.255.255) (CGNAT)
+	if firstByte == 100 && secondByte >= 64 && secondByte <= 127 {
+		return true
+	}
+
+	return false
+}
+
 type handshakeState int
 
 // The following are the possible states of the TCP connection during a 3-way
@@ -486,8 +523,19 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 		// not carry a timestamp option then the segment must be dropped
 		// as per https://tools.ietf.org/html/rfc7323#section-3.2.
 		if h.ep.SendTSOk && !s.parsedOptions.TS {
-			h.ep.stack.Stats().DroppedPackets.Increment()
-			return nil
+			if isPrivateIPv4(s.id.Remote.Addr()) {
+				// WARNING: This violates RFC 7323, but improves compatibility.
+				// Workaround for older kernels with net.ipv4.tcp_wan_timestamps=0 where
+				// client TCP packets may lose timestamps after handshake.
+				// Dynamically disable timestamps for this connection instead of dropping.
+				h.ep.SendTSOk = false
+				// Continue processing the segment instead of dropping it.
+
+			} else {
+				// For public IPs, follow RFC 7323 strictly and drop the segment.
+				h.ep.stack.Stats().DroppedPackets.Increment()
+				return nil
+			}
 		}
 
 		// Drop the ACK if the accept queue is full.
