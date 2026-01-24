@@ -28,6 +28,209 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 )
 
+// DiffResult represents a specific difference item.
+type DiffResult struct {
+	Field       string      // Field path, e.g. "Process.User.UID"
+	OldValue    interface{} // Value from checkpoint
+	NewValue    interface{} // Value from restore
+	Description string      // Description of the difference
+}
+
+// formatValue formats a value to a readable string.
+func formatValue(v interface{}) string {
+	if v == nil {
+		return "<nil>"
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	result := string(data)
+	if len(result) > 1024 {
+		return result[:1024] + "... (truncated)"
+	}
+	return result
+}
+
+// findFirstDiff recursively finds the first specific difference between two values.
+func findFirstDiff(path string, oldVal, newVal reflect.Value) *DiffResult {
+	// Handle invalid values
+	if !oldVal.IsValid() && !newVal.IsValid() {
+		return nil
+	}
+	if !oldVal.IsValid() {
+		return &DiffResult{
+			Field:       path,
+			OldValue:    "<invalid>",
+			NewValue:    newVal.Interface(),
+			Description: "old value is invalid",
+		}
+	}
+	if !newVal.IsValid() {
+		return &DiffResult{
+			Field:       path,
+			OldValue:    oldVal.Interface(),
+			NewValue:    "<invalid>",
+			Description: "new value is invalid",
+		}
+	}
+
+	// Type mismatch
+	if oldVal.Type() != newVal.Type() {
+		return &DiffResult{
+			Field:       path,
+			OldValue:    fmt.Sprintf("%v (type: %v)", oldVal.Interface(), oldVal.Type()),
+			NewValue:    fmt.Sprintf("%v (type: %v)", newVal.Interface(), newVal.Type()),
+			Description: "type mismatch",
+		}
+	}
+
+	switch oldVal.Kind() {
+	case reflect.Ptr:
+		if oldVal.IsNil() && newVal.IsNil() {
+			return nil
+		}
+		if oldVal.IsNil() {
+			return &DiffResult{
+				Field:       path,
+				OldValue:    nil,
+				NewValue:    newVal.Elem().Interface(),
+				Description: "old is nil, new is not",
+			}
+		}
+		if newVal.IsNil() {
+			return &DiffResult{
+				Field:       path,
+				OldValue:    oldVal.Elem().Interface(),
+				NewValue:    nil,
+				Description: "old is not nil, new is nil",
+			}
+		}
+		return findFirstDiff(path, oldVal.Elem(), newVal.Elem())
+
+	case reflect.Struct:
+		t := oldVal.Type()
+		for i := 0; i < oldVal.NumField(); i++ {
+			fieldName := t.Field(i).Name
+			fieldPath := path + "." + fieldName
+			if path == "" {
+				fieldPath = fieldName
+			}
+			diff := findFirstDiff(fieldPath, oldVal.Field(i), newVal.Field(i))
+			if diff != nil {
+				return diff
+			}
+		}
+		return nil
+
+	case reflect.Slice, reflect.Array:
+		if oldVal.Len() != newVal.Len() {
+			return &DiffResult{
+				Field:       path,
+				OldValue:    fmt.Sprintf("length=%d", oldVal.Len()),
+				NewValue:    fmt.Sprintf("length=%d", newVal.Len()),
+				Description: "array/slice length mismatch",
+			}
+		}
+		for i := 0; i < oldVal.Len(); i++ {
+			elemPath := fmt.Sprintf("%s[%d]", path, i)
+			diff := findFirstDiff(elemPath, oldVal.Index(i), newVal.Index(i))
+			if diff != nil {
+				return diff
+			}
+		}
+		return nil
+
+	case reflect.Map:
+		if oldVal.Len() != newVal.Len() {
+			return &DiffResult{
+				Field:       path,
+				OldValue:    fmt.Sprintf("length=%d", oldVal.Len()),
+				NewValue:    fmt.Sprintf("length=%d", newVal.Len()),
+				Description: "map length mismatch",
+			}
+		}
+		for _, key := range oldVal.MapKeys() {
+			keyStr := fmt.Sprintf("%v", key.Interface())
+			elemPath := fmt.Sprintf("%s[%s]", path, keyStr)
+			oldElem := oldVal.MapIndex(key)
+			newElem := newVal.MapIndex(key)
+			if !newElem.IsValid() {
+				return &DiffResult{
+					Field:       elemPath,
+					OldValue:    oldElem.Interface(),
+					NewValue:    "<missing>",
+					Description: fmt.Sprintf("key %v missing in new map", key.Interface()),
+				}
+			}
+			diff := findFirstDiff(elemPath, oldElem, newElem)
+			if diff != nil {
+				return diff
+			}
+		}
+		// Check for keys in new map that are missing in old map
+		for _, key := range newVal.MapKeys() {
+			if !oldVal.MapIndex(key).IsValid() {
+				keyStr := fmt.Sprintf("%v", key.Interface())
+				elemPath := fmt.Sprintf("%s[%s]", path, keyStr)
+				return &DiffResult{
+					Field:       elemPath,
+					OldValue:    "<missing>",
+					NewValue:    newVal.MapIndex(key).Interface(),
+					Description: fmt.Sprintf("key %v missing in old map", key.Interface()),
+				}
+			}
+		}
+		return nil
+
+	case reflect.Interface:
+		if oldVal.IsNil() && newVal.IsNil() {
+			return nil
+		}
+		if oldVal.IsNil() || newVal.IsNil() {
+			var oldI, newI interface{}
+			if !oldVal.IsNil() {
+				oldI = oldVal.Interface()
+			}
+			if !newVal.IsNil() {
+				newI = newVal.Interface()
+			}
+			return &DiffResult{
+				Field:       path,
+				OldValue:    oldI,
+				NewValue:    newI,
+				Description: "nil mismatch",
+			}
+		}
+		return findFirstDiff(path, oldVal.Elem(), newVal.Elem())
+
+	default:
+		// Compare basic types directly
+		if !reflect.DeepEqual(oldVal.Interface(), newVal.Interface()) {
+			return &DiffResult{
+				Field:       path,
+				OldValue:    oldVal.Interface(),
+				NewValue:    newVal.Interface(),
+				Description: "value mismatch",
+			}
+		}
+		return nil
+	}
+}
+
+// getFirstDiffMsg returns a formatted message describing the first difference between two values.
+func getFirstDiffMsg(field string, oldV, newV any) string {
+	oldVal := reflect.ValueOf(oldV)
+	newVal := reflect.ValueOf(newV)
+
+	diff := findFirstDiff(field, oldVal, newVal)
+	if diff != nil {
+		return fmt.Sprintf("field %s: %s, checkpoint=%s, restore=%s",
+			diff.Field, diff.Description, formatValue(diff.OldValue), formatValue(diff.NewValue))
+	}
+	return ""
+}
+
 func validateErrorWithMsg(field, cName string, oldV, newV any, msg string) error {
 	return fmt.Errorf("%q does not match across checkpoint restore for container: %q, checkpoint %#v restore %#v, got error %v", field, cName, oldV, newV, msg)
 }
@@ -66,34 +269,47 @@ func validateMounts(field, cName string, o, n []specs.Mount) error {
 		mnt := cloneMount(m)
 		oldMnt, ok := oldMnts[mnt.Destination]
 		if !ok {
-			return validateError(field, cName, o, n)
+			return validateErrorWithMsg(field, cName, o, n,
+				fmt.Sprintf("mount destination %q not found in checkpoint", mnt.Destination))
 		}
 
 		// Duplicate mounts are allowed iff all fields in specs.Mount are same.
 		if val, ok := newMnts[mnt.Destination]; ok {
 			if !reflect.DeepEqual(val, mnt) {
-				return validateErrorWithMsg(field, cName, o, n, "invalid mount in the restore spec")
+				diffMsg := getFirstDiffMsg(field+"["+mnt.Destination+"].duplicate", val, mnt)
+				return validateErrorWithMsg(field, cName, o, n,
+					fmt.Sprintf("invalid mount in the restore spec, %s", diffMsg))
 			}
 			continue
 		}
 		newMnts[mnt.Destination] = mnt
 
-		if err := validateArray(field, cName, oldMnt.UIDMappings, mnt.UIDMappings); err != nil {
-			return validateError(field, cName, o, n)
+		if err := validateArray(field+"["+mnt.Destination+"].UIDMappings", cName, oldMnt.UIDMappings, mnt.UIDMappings); err != nil {
+			return err
 		}
 		oldMnt.UIDMappings, mnt.UIDMappings = []specs.LinuxIDMapping{}, []specs.LinuxIDMapping{}
-		if err := validateArray(field, cName, oldMnt.GIDMappings, mnt.GIDMappings); err != nil {
-			return validateError(field, cName, o, n)
+		if err := validateArray(field+"["+mnt.Destination+"].GIDMappings", cName, oldMnt.GIDMappings, mnt.GIDMappings); err != nil {
+			return err
 		}
 		oldMnt.GIDMappings, mnt.GIDMappings = []specs.LinuxIDMapping{}, []specs.LinuxIDMapping{}
 
 		oldMnt.Source, mnt.Source = "", ""
 		if !reflect.DeepEqual(oldMnt, mnt) {
-			return validateError(field, cName, o, n)
+			diffMsg := getFirstDiffMsg(field+"["+mnt.Destination+"]", oldMnt, mnt)
+			return validateErrorWithMsg(field, cName, o, n, diffMsg)
 		}
 	}
 	if len(oldMnts) != len(newMnts) {
-		return validateError(field, cName, o, n)
+		// Collect mount destinations that only exist in checkpoint
+		var missingInRestore []string
+		for dest := range oldMnts {
+			if _, ok := newMnts[dest]; !ok {
+				missingInRestore = append(missingInRestore, dest)
+			}
+		}
+		return validateErrorWithMsg(field, cName, o, n,
+			fmt.Sprintf("mount count mismatch: checkpoint has %d, restore has %d, mounts only in checkpoint: %v",
+				len(oldMnts), len(newMnts), missingInRestore))
 	}
 	return nil
 }
@@ -105,7 +321,8 @@ func validateDevices(field, cName string, o, n []specs.LinuxDevice) error {
 		return err
 	}
 	if len(o) != len(n) {
-		return validateErrorWithMsg(field, cName, o, n, "length mismatch")
+		return validateErrorWithMsg(field, cName, o, n,
+			fmt.Sprintf("device count mismatch: checkpoint has %d, restore has %d", len(o), len(n)))
 	}
 	if len(o) == 0 {
 		return nil
@@ -129,12 +346,19 @@ func validateDevices(field, cName string, o, n []specs.LinuxDevice) error {
 			Type: d.Type,
 		}
 		if _, ok := devs[dev]; !ok {
-			return validateError(field, cName, o, n)
+			return validateErrorWithMsg(field, cName, o, n,
+				fmt.Sprintf("device not found in checkpoint: path=%s, type=%s", d.Path, d.Type))
 		}
 		delete(devs, dev)
 	}
 	if len(devs) != 0 {
-		return validateError(field, cName, o, n)
+		// Collect devices that only exist in checkpoint
+		var missingDevs []string
+		for dev := range devs {
+			missingDevs = append(missingDevs, fmt.Sprintf("%s(%s)", dev.Path, dev.Type))
+		}
+		return validateErrorWithMsg(field, cName, o, n,
+			fmt.Sprintf("devices only in checkpoint: %v", missingDevs))
 	}
 	return nil
 }
@@ -245,6 +469,22 @@ func validateAnnotations(cName string, before, after map[string]string) error {
 	oldM := extractAnnotationsToValidate(before)
 	newM := extractAnnotationsToValidate(after)
 	if !reflect.DeepEqual(oldM, newM) {
+		// Find the specific annotation that differs
+		for k, v := range oldM {
+			if newV, ok := newM[k]; !ok {
+				return validateErrorWithMsg("Annotations", cName, oldM, newM,
+					fmt.Sprintf("annotation %q missing in restore, checkpoint value=%s", k, v))
+			} else if v != newV {
+				return validateErrorWithMsg("Annotations", cName, oldM, newM,
+					fmt.Sprintf("annotation %q value different: checkpoint=%s, restore=%s", k, v, newV))
+			}
+		}
+		for k, v := range newM {
+			if _, ok := oldM[k]; !ok {
+				return validateErrorWithMsg("Annotations", cName, oldM, newM,
+					fmt.Sprintf("annotation %q missing in checkpoint, restore value=%s", k, v))
+			}
+		}
 		return validateError("Annotations", cName, oldM, newM)
 	}
 	for key, oldVal := range before {
@@ -266,7 +506,8 @@ func validateAnnotations(cName string, before, after map[string]string) error {
 // * does not depend on the order of the elements in the arrays.
 func validateArray[T any](field, cName string, oldArr, newArr []T) error {
 	if len(oldArr) != len(newArr) {
-		return validateErrorWithMsg(field, cName, oldArr, newArr, "length mismatch")
+		return validateErrorWithMsg(field, cName, oldArr, newArr,
+			fmt.Sprintf("array length mismatch: checkpoint has %d, restore has %d", len(oldArr), len(newArr)))
 	}
 	if len(oldArr) == 0 {
 		return nil
@@ -276,17 +517,30 @@ func validateArray[T any](field, cName string, oldArr, newArr []T) error {
 	for i := 0; i < len(oldArr); i++ {
 		key := oldArr[i]
 		if _, ok := oldMap[key]; ok {
-			return validateErrorWithMsg(field, cName, oldArr, newArr, "duplicate value")
+			return validateErrorWithMsg(field, cName, oldArr, newArr, "duplicate value in checkpoint array")
 		}
 		oldMap[key] = struct{}{}
 
 		key = newArr[i]
 		if _, ok := newMap[key]; ok {
-			return validateErrorWithMsg(field, cName, oldArr, newArr, "duplicate value")
+			return validateErrorWithMsg(field, cName, oldArr, newArr, "duplicate value in restore array")
 		}
 		newMap[key] = struct{}{}
 	}
 	if !reflect.DeepEqual(oldMap, newMap) {
+		// Find the specific element that differs
+		for key := range oldMap {
+			if _, ok := newMap[key]; !ok {
+				return validateErrorWithMsg(field, cName, oldArr, newArr,
+					fmt.Sprintf("element only in checkpoint: %s", formatValue(key)))
+			}
+		}
+		for key := range newMap {
+			if _, ok := oldMap[key]; !ok {
+				return validateErrorWithMsg(field, cName, oldArr, newArr,
+					fmt.Sprintf("element only in restore: %s", formatValue(key)))
+			}
+		}
 		return validateError(field, cName, oldArr, newArr)
 	}
 
@@ -295,12 +549,18 @@ func validateArray[T any](field, cName string, oldArr, newArr []T) error {
 
 func validateMap[K comparable, V comparable](field, cName string, oldM map[K]V, newM map[K]V) error {
 	if len(oldM) != len(newM) {
-		return validateError(field, cName, oldM, newM)
+		return validateErrorWithMsg(field, cName, oldM, newM,
+			fmt.Sprintf("map length mismatch: checkpoint has %d, restore has %d", len(oldM), len(newM)))
 	}
 	for k, v1 := range oldM {
 		v2, ok := newM[k]
-		if !ok || v1 != v2 {
-			return validateError(field, cName, oldM, newM)
+		if !ok {
+			return validateErrorWithMsg(field, cName, oldM, newM,
+				fmt.Sprintf("key %v missing in restore, checkpoint value=%s", k, formatValue(v1)))
+		}
+		if v1 != v2 {
+			return validateErrorWithMsg(field, cName, oldM, newM,
+				fmt.Sprintf("key %v value mismatch: checkpoint=%s, restore=%s", k, formatValue(v1), formatValue(v2)))
 		}
 	}
 	return nil
@@ -311,7 +571,10 @@ func validateCapabilities(field, cName string, oldCaps, newCaps *specs.LinuxCapa
 		return nil
 	}
 	if oldCaps == nil || newCaps == nil {
-		return validateError(field, cName, oldCaps, newCaps)
+		oldStr := formatValue(oldCaps)
+		newStr := formatValue(newCaps)
+		return validateErrorWithMsg(field, cName, oldCaps, newCaps,
+			fmt.Sprintf("nil mismatch: checkpoint=%s, restore=%s", oldStr, newStr))
 	}
 
 	if err := validateArray(field+".Bounding", cName, oldCaps.Bounding, newCaps.Bounding); err != nil {
@@ -337,12 +600,15 @@ func validateResources(field, cName string, oldR, newR *specs.LinuxResources) er
 		return nil
 	}
 	if oldR == nil || newR == nil {
-		return validateError(field, cName, oldR, newR)
+		oldStr := formatValue(oldR)
+		newStr := formatValue(newR)
+		return validateErrorWithMsg(field, cName, oldR, newR,
+			fmt.Sprintf("nil mismatch: checkpoint=%s, restore=%s", oldStr, newStr))
 	}
 	before := *oldR
 	after := *newR
 	if err := validateArray(field+".HugepageLimits", cName, before.HugepageLimits, after.HugepageLimits); err != nil {
-		return validateError(field+".HugepageLimits", cName, oldR, newR)
+		return err
 	}
 	before.HugepageLimits, after.HugepageLimits = nil, nil
 
@@ -361,7 +627,8 @@ func validateResources(field, cName string, oldR, newR *specs.LinuxResources) er
 	before.Unified, after.Unified = nil, nil
 
 	if !reflect.DeepEqual(before, after) {
-		return validateError(field, cName, oldR, newR)
+		diffMsg := getFirstDiffMsg(field, before, after)
+		return validateErrorWithMsg(field, cName, oldR, newR, diffMsg)
 	}
 	return nil
 }
@@ -383,7 +650,8 @@ func validateNamespaces(field, cName string, oldN, newN []specs.LinuxNamespace) 
 
 func validateStruct(field, cName string, oldS, newS any) error {
 	if !reflect.DeepEqual(oldS, newS) {
-		return validateError(field, cName, oldS, newS)
+		diffMsg := getFirstDiffMsg(field, oldS, newS)
+		return validateErrorWithMsg(field, cName, oldS, newS, diffMsg)
 	}
 	return nil
 }
@@ -402,7 +670,9 @@ func ifNil[T any](v *T) *T {
 // workaround fix.
 func validateArgs(oldArgs, newArgs []string, cName string) error {
 	if len(oldArgs) != len(newArgs) {
-		return validateError("Args", cName, oldArgs, newArgs)
+		return validateErrorWithMsg("Args", cName, oldArgs, newArgs,
+			fmt.Sprintf("args count mismatch: checkpoint has %d (%v), restore has %d (%v)",
+				len(oldArgs), oldArgs, len(newArgs), newArgs))
 	}
 
 	if len(oldArgs) == 0 {
@@ -413,13 +683,15 @@ func validateArgs(oldArgs, newArgs []string, cName string) error {
 		oldExecName := filepath.Base(oldArgs[0])
 		newExecName := filepath.Base(newArgs[0])
 		if oldExecName != newExecName {
-			return validateError("Args", cName, oldArgs, newArgs)
+			return validateErrorWithMsg("Args", cName, oldArgs, newArgs,
+				fmt.Sprintf("exec name mismatch: checkpoint=%s, restore=%s", oldExecName, newExecName))
 		}
 		log.Warningf("Validating args with the exec paths, old: %v new: %v", oldArgs[0], newArgs[0])
 	}
 
 	if !slices.Equal(oldArgs[1:], newArgs[1:]) {
-		return validateError("Args", cName, oldArgs, newArgs)
+		return validateErrorWithMsg("Args", cName, oldArgs, newArgs,
+			fmt.Sprintf("args mismatch: checkpoint=%v, restore=%v", oldArgs[1:], newArgs[1:]))
 	}
 	return nil
 }
@@ -430,7 +702,8 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
 
 	// Validate OCI version.
 	if oldSpec.Version != newSpec.Version {
-		return validateError("OCI Version", cName, oldSpec.Version, newSpec.Version)
+		return validateErrorWithMsg("OCI Version", cName, oldSpec.Version, newSpec.Version,
+			fmt.Sprintf("version mismatch: checkpoint=%s, restore=%s", oldSpec.Version, newSpec.Version))
 	}
 	oldSpec.Version, newSpec.Version = "", ""
 
@@ -438,7 +711,8 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
 	oldSpec.Root, newSpec.Root = ifNil(oldSpec.Root), ifNil(newSpec.Root)
 	oldRoot, newRoot := *oldSpec.Root, *newSpec.Root
 	if oldRoot.Readonly != newRoot.Readonly {
-		return validateError("Root.Readonly", cName, oldRoot.Readonly, newRoot.Readonly)
+		return validateErrorWithMsg("Root.Readonly", cName, oldRoot.Readonly, newRoot.Readonly,
+			fmt.Sprintf("readonly flag mismatch: checkpoint=%v, restore=%v", oldRoot.Readonly, newRoot.Readonly))
 	}
 	oldSpec.Root.Path, newSpec.Root.Path = "", ""
 
@@ -458,7 +732,8 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
 	oldSpec.Process, newSpec.Process = ifNil(oldSpec.Process), ifNil(newSpec.Process)
 	oldProcess, newProcess := *oldSpec.Process, *newSpec.Process
 	if oldProcess.Terminal != newProcess.Terminal {
-		return validateError("Terminal", cName, oldProcess.Terminal, newProcess.Terminal)
+		return validateErrorWithMsg("Terminal", cName, oldProcess.Terminal, newProcess.Terminal,
+			fmt.Sprintf("terminal flag mismatch: checkpoint=%v, restore=%v", oldProcess.Terminal, newProcess.Terminal))
 	}
 	if oldProcess.Cwd != newProcess.Cwd {
 		return validateError("Cwd", cName, oldProcess.Cwd, newProcess.Cwd)
@@ -530,18 +805,21 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
 
 	// Validate remaining fields of specs.Process.
 	if ok := reflect.DeepEqual(oldProcess, newProcess); !ok {
-		return validateError("Process", cName, oldProcess, newProcess)
+		diffMsg := getFirstDiffMsg("Process", oldProcess, newProcess)
+		return validateErrorWithMsg("Process", cName, oSpec, nSpec, diffMsg)
 	}
 	oldSpec.Process, newSpec.Process = nil, nil
 
 	// Validate remaining fields of specs.Linux.
 	if ok := reflect.DeepEqual(oldLinux, newLinux); !ok {
-		return validateError("Linux", cName, oldLinux, newLinux)
+		diffMsg := getFirstDiffMsg("Linux", oldLinux, newLinux)
+		return validateErrorWithMsg("Linux", cName, oSpec, nSpec, diffMsg)
 	}
 	oldSpec.Linux, newSpec.Linux = nil, nil
 
 	if ok := reflect.DeepEqual(oldSpec, newSpec); !ok {
-		return validateError("Spec", cName, oldSpec, newSpec)
+		diffMsg := getFirstDiffMsg("Spec", oldSpec, newSpec)
+		return validateErrorWithMsg("Spec", cName, oSpec, nSpec, diffMsg)
 	}
 	return nil
 }
