@@ -1982,8 +1982,12 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 				if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
 					log.Warningf("PERF: [Lifecycle CPU] Sandbox teardown after root container exit will run under the application CPU limit: %v. This slows down gVisor teardown.", err)
 				}
-				if err := s.waitForStopped(); err != nil {
-					return unix.WaitStatus(0), err
+				// For root container, wait for sandbox to stop only if it was not restored.
+				// Skip waiting if sandbox was restored, as it's not our child process.
+				if !s.Restored {
+					if err := s.waitForStopped(); err != nil {
+						return unix.WaitStatus(0), err
+					}
 				}
 			}
 			// It worked!
