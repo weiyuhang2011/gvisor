@@ -2768,6 +2768,14 @@ func (l *Loader) signalProcess(cid string, tgid kernel.ThreadID, signo int32) er
 	// container in question.
 	tg := l.k.RootPIDNamespace().ThreadGroupWithID(tgid)
 	if tg == nil {
+		// Special case: if the root container (sandbox) is not started (e.g., during restore
+		// waiting for other containers) and we receive SIGKILL, exit the sandbox process directly.
+		// This handles the case where a pod is deleted before all containers are restored.
+		// We only do this for the root container to avoid affecting non-root containers.
+		if cid == l.sandboxID && strings.Contains(err.Error(), fmt.Sprintf("container %q not started", cid)) && signo == int32(linux.SIGKILL) {
+			log.Warningf("loader.signalProcess: root container %q not started, but received SIGKILL. Exiting sandbox process.", cid)
+			os.Exit(128 + int(linux.SIGKILL))
+		}
 		return fmt.Errorf("no such process with PID %d", tgid)
 	}
 	if tg.Leader().ContainerID() != cid {
