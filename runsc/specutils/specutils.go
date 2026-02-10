@@ -98,6 +98,11 @@ const (
 	// AnnotationCPUFeatures is the annotation used to control cpu features
 	// that exposed to user apps.
 	AnnotationCPUFeatures = "dev.gvisor.internal.cpufeatures"
+
+	// AnnotationTmpfsOnTmp is the annotation used to enable mounting an
+	// internal tmpfs at /tmp. When not set or set to "false", /tmp will
+	// not be automatically overlaid with tmpfs.
+	AnnotationTmpfsOnTmp = "dev.gvisor.internal.tmpfs-on-tmp"
 )
 
 // LINT.ThenChange(:Features)
