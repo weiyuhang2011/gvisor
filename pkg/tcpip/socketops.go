@@ -230,6 +230,11 @@ type SocketOptions struct {
 	// the incoming packet should be returned as an ancillary message.
 	receiveOriginalDstAddress atomicbitops.Uint32
 
+	// bindAddressNoPort determines whether IP_BIND_ADDRESS_NO_PORT is enabled.
+	// This option is silently accepted for compatibility but does not affect
+	// the actual binding behavior in gVisor.
+	bindAddressNoPort atomicbitops.Uint32
+
 	// ipv4RecvErrEnabled determines whether extended reliable error message
 	// passing is enabled for IPv4.
 	ipv4RecvErrEnabled atomicbitops.Uint32
@@ -294,6 +299,16 @@ type SocketOptions struct {
 	//
 	// +checklocks:mu
 	linger LingerOption
+}
+
+// GetBindAddressNoPort gets value for IP_BIND_ADDRESS_NO_PORT option.
+func (so *SocketOptions) GetBindAddressNoPort() bool {
+	return so.bindAddressNoPort.Load() != 0
+}
+
+// SetBindAddressNoPort sets value for IP_BIND_ADDRESS_NO_PORT option.
+func (so *SocketOptions) SetBindAddressNoPort(v bool) {
+	storeAtomicBool(&so.bindAddressNoPort, v)
 }
 
 // InitHandler initializes the handler. This must be called before using the

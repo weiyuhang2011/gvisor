@@ -1925,6 +1925,14 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		}
 		vP := primitive.Int32(v)
 		return &vP, nil
+
+	case linux.IP_BIND_ADDRESS_NO_PORT:
+		if outLen < sizeOfInt32 {
+			return nil, syserr.ErrInvalidArgument
+		}
+
+		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetBindAddressNoPort()))
+		return &v, nil
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
@@ -2951,6 +2959,20 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 			return syserr.ErrNotSupported
 		}
 		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(v)))
+	case linux.IP_BIND_ADDRESS_NO_PORT:
+		if len(optVal) == 0 {
+			return nil
+		}
+		v, err := parseIntOrChar(optVal)
+		if err != nil {
+			return err
+		}
+		if v != 0 {
+			log.Warningf("IP_BIND_ADDRESS_NO_PORT is set but the actual bind behavior (deferring port allocation to connect time) is not implemented; the value is stored but has no effect")
+		}
+		ep.SocketOptions().SetBindAddressNoPort(v != 0)
+		return nil
+
 	case linux.IP_RECVOPTS,
 		linux.IP_RETOPTS,
 		linux.IP_ROUTER_ALERT,
@@ -2959,7 +2981,6 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 		linux.IP_TRANSPARENT,
 		linux.IP_MINTTL,
 		linux.IP_NODEFRAG,
-		linux.IP_BIND_ADDRESS_NO_PORT,
 		linux.IP_UNICAST_IF,
 		linux.IP_MULTICAST_ALL,
 		linux.IP_CHECKSUM,
