@@ -102,6 +102,14 @@ type endpoint struct {
 	// +checklocks:mu
 	readShutdown bool
 
+	// corkBuf holds pending data when MSG_MORE is used. Data is accumulated
+	// here until a write without MSG_MORE flushes it as a single UDP packet.
+	// +checklocks:mu
+	corkBuf []byte
+	// corkDst holds the destination address for corked data.
+	// +checklocks:mu
+	corkDst *tcpip.FullAddress
+
 	// effectiveNetProtos contains the network protocols actually in use. In
 	// most cases it will only contain "netProto", but in cases like IPv6
 	// endpoints with v6only set to false, this could include multiple
@@ -232,6 +240,10 @@ func (e *endpoint) closeLocked() {
 		p.pkt.DecRef()
 	}
 	e.rcvMu.Unlock()
+
+	// Clean up cork buffer.
+	e.corkBuf = nil
+	e.corkDst = nil
 
 	e.net.Shutdown()
 	e.net.Close()
@@ -488,33 +500,69 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 	}, nil
 }
 
-// +checklocksexclude:e.rcvMu
-// +checklocksexclude:e.mu
-// +checklocksexclude:e.lastErrorMu
-func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcpip.Error) {
-	// prepareForWrite releases e.mu before sending. Loopback delivery is
-	// synchronous, so an ICMP response can reenter onICMPError, which takes
-	// e.mu.RLock(). Holding e.mu for a send can deadlock, including if a writer
-	// is waiting when onICMPError tries to take a second read lock.
+// flushCorkAndUnlock flushes accumulated cork buffer as a single UDP packet.
+// The caller must hold e.mu in exclusive mode. This function releases e.mu
+// before sending and does NOT re-acquire it on return.
+//
+// +checklocksrelease:e.mu
+func (e *endpoint) flushCorkAndUnlock(extraData []byte, opts tcpip.WriteOptions) (int64, tcpip.Error) {
+	// Merge cork buffer data with current data.
+	var payload []byte
+	if len(e.corkBuf) > 0 {
+		payload = make([]byte, len(e.corkBuf)+len(extraData))
+		copy(payload, e.corkBuf)
+		copy(payload[len(e.corkBuf):], extraData)
+	} else {
+		payload = extraData
+	}
+	totalLen := len(payload)
 
-	if err := e.LastError(); err != nil {
-		return 0, err
+	// Check merged payload size limit (same as cork append check).
+	// Linux limits cork payload to 65535 - IPv4 header (20) - UDP header (8) = 65507.
+	const maxCorkPayload = header.UDPMaximumPacketSize - header.IPv4MinimumSize - header.UDPMinimumSize
+	if totalLen > maxCorkPayload {
+		e.mu.Unlock()
+		return 0, &tcpip.ErrMessageTooLong{}
 	}
 
-	udpInfo, err := e.prepareForWrite(p, opts)
-	if err != nil {
-		return 0, err
+	// Use the destination address saved during cork if available.
+	if opts.To == nil && e.corkDst != nil {
+		opts.To = e.corkDst
+	}
+
+	// Clear cork state.
+	e.corkBuf = nil
+	e.corkDst = nil
+
+	// Release the write lock since we cannot hold it during send
+	// (to avoid deadlock).
+	e.mu.Unlock()
+
+	var r bytes.Reader
+	r.Reset(payload)
+	udpInfo, prepErr := e.prepareForWrite(&r, opts)
+	if prepErr != nil {
+		return 0, prepErr
 	}
 	defer udpInfo.ctx.Release()
 
-	dataSz := p.Len()
 	pktInfo := udpInfo.ctx.PacketInfo()
-	pkt, err := udpInfo.ctx.TryNewPacketBufferFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p)
-	if err != nil {
-		return 0, err
+	pkt, pktErr := udpInfo.ctx.TryNewPacketBufferFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), &r)
+	if pktErr != nil {
+		return 0, pktErr
 	}
 	defer pkt.DecRef()
 
+	// Send the UDP packet (same as the original write path).
+	sendErr := e.sendUDP(udpInfo, pkt, pktInfo)
+	if sendErr != nil {
+		return 0, sendErr
+	}
+	return int64(totalLen), nil
+}
+
+// sendUDP builds the UDP header and sends the packet.
+func (e *endpoint) sendUDP(udpInfo udpPacketInfo, pkt *stack.PacketBuffer, pktInfo network.WritePacketInfo) tcpip.Error {
 	// Initialize the UDP header.
 	udp := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
 	pkt.TransportProtocolNumber = ProtocolNumber
@@ -562,11 +610,97 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	}
 	if err := udpInfo.ctx.WritePacket(pkt, false /* headerIncluded */); err != nil {
 		e.stack.Stats().UDP.PacketSendErrors.Increment()
-		return 0, err
+		return err
 	}
 
 	// Track count of packets sent.
 	e.stack.Stats().UDP.PacketsSent.Increment()
+	return nil
+}
+
+// +checklocksexclude:e.rcvMu
+// +checklocksexclude:e.mu
+// +checklocksexclude:e.lastErrorMu
+func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcpip.Error) {
+	// prepareForWrite releases e.mu before sending. Loopback delivery is
+	// synchronous, so an ICMP response can reenter onICMPError, which takes
+	// e.mu.RLock(). Holding e.mu for a send can deadlock, including if a writer
+	// is waiting when onICMPError tries to take a second read lock.
+
+	if err := e.LastError(); err != nil {
+		return 0, err
+	}
+
+	// Handle MSG_MORE cork semantics.
+	if opts.More {
+		// Read the payload data.
+		data := make([]byte, p.Len())
+		if _, err := io.ReadFull(p, data); err != nil {
+			return 0, &tcpip.ErrBadBuffer{}
+		}
+
+		e.mu.Lock()
+		// Check cork buffer size limit. Linux limits corked data via
+		// ip_append_data which checks cork->length against
+		// maxnonfragsize. The limit is 65535 - IPv4 header (20) -
+		// UDP header (8) = 65507 bytes.
+		const maxCorkPayload = header.UDPMaximumPacketSize - header.IPv4MinimumSize - header.UDPMinimumSize
+		if len(e.corkBuf)+len(data) > maxCorkPayload {
+			e.mu.Unlock()
+			return 0, &tcpip.ErrMessageTooLong{}
+		}
+		e.corkBuf = append(e.corkBuf, data...)
+		if opts.To != nil && e.corkDst == nil {
+			dst := *opts.To
+			e.corkDst = &dst
+		}
+		e.mu.Unlock()
+		return int64(len(data)), nil
+	}
+
+	// Check if there is cork buffer data that needs to be merged and sent.
+	e.mu.Lock()
+	if len(e.corkBuf) > 0 {
+		// Read current payload.
+		extraData := make([]byte, p.Len())
+		if _, err := io.ReadFull(p, extraData); err != nil {
+			e.mu.Unlock()
+			return 0, &tcpip.ErrBadBuffer{}
+		}
+		currentPayloadLen := int64(len(extraData))
+		// flushCorkAndUnlock releases the lock internally and does not
+		// re-acquire it, so no Unlock is needed after this call.
+		_, err := e.flushCorkAndUnlock(extraData, opts)
+		if err != nil {
+			return 0, err
+		}
+		// Only return the payload size of the current sendto call, not the
+		// merged total. The SendMsg loop accumulates total from
+		// src.NumBytes() (the current call's payload), so returning the
+		// merged total would cause total != src.NumBytes(), leading to
+		// an infinite loop.
+		return currentPayloadLen, nil
+	}
+	e.mu.Unlock()
+
+	udpInfo, err := e.prepareForWrite(p, opts)
+	if err != nil {
+		return 0, err
+	}
+	defer udpInfo.ctx.Release()
+
+	dataSz := p.Len()
+	pktInfo := udpInfo.ctx.PacketInfo()
+	pkt, err := udpInfo.ctx.TryNewPacketBufferFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p)
+	if err != nil {
+		return 0, err
+	}
+	defer pkt.DecRef()
+
+	sendErr := e.sendUDP(udpInfo, pkt, pktInfo)
+	if sendErr != nil {
+		return 0, sendErr
+	}
 	return int64(dataSz), nil
 }
 

@@ -427,9 +427,11 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 	defer e.mu.RUnlock()
 
 	// MSG_MORE is unimplemented. This also means that MSG_EOR is a no-op.
-	if opts.More {
-		return WriteContext{}, &tcpip.ErrInvalidOptionValue{}
-	}
+	// Silently ignore MSG_MORE for compatibility instead of returning an
+	// error. The data will be sent immediately without cork optimization.
+	// if opts.More {
+	// 	return WriteContext{}, &tcpip.ErrInvalidOptionValue{}
+	// }
 
 	if e.State() == transport.DatagramEndpointStateClosed {
 		return WriteContext{}, &tcpip.ErrInvalidEndpointState{}
