@@ -50,6 +50,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -90,6 +91,15 @@ type FilesystemOptions struct {
 	// LowerRoots contains the roots of the immutable lower layers of the
 	// overlay. LowerRoots is immutable.
 	LowerRoots []vfs.VirtualDentry
+
+	// UseRealDiskStatFS, if true, merges the lower layer's real-time
+	// disk capacity into the upper layer's statfs result.
+	UseRealDiskStatFS bool
+
+	// IsFilestoreBacked indicates whether the upper layer uses a
+	// filestore on disk (self/dir= mode). If true, the lower layer's
+	// free space already accounts for container writes.
+	IsFilestoreBacked bool
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -817,6 +827,47 @@ func (fs *filesystem) statFS(ctx context.Context) (linux.Statfs, error) {
 		return linux.Statfs{}, err
 	}
 	fsstat.Type = linux.OVERLAYFS_SUPER_MAGIC
+
+	// Merge real disk capacity from the lower layer when the upper
+	// layer is tmpfs and doesn't reflect actual disk size.
+	if fs.opts.UseRealDiskStatFS && fs.opts.UpperRoot.Ok() && len(fs.opts.LowerRoots) > 0 {
+		lowerStat, err := fs.vfsfs.VirtualFilesystem().StatFSAt(ctx, fs.creds, &vfs.PathOperation{
+			Root:  fs.opts.LowerRoots[0],
+			Start: fs.opts.LowerRoots[0],
+		})
+		if err == nil && lowerStat.BlockSize > 0 {
+			upperBlockSize := uint64(fsstat.BlockSize)
+			if upperBlockSize == 0 {
+				upperBlockSize = uint64(hostarch.PageSize)
+			}
+			lowerBlockSize := uint64(lowerStat.BlockSize)
+
+			fsstat.Blocks = lowerStat.Blocks * lowerBlockSize / upperBlockSize
+
+			if fs.opts.IsFilestoreBacked {
+				// Filestore-backed: lower layer already reflects writes.
+				fsstat.BlocksFree = lowerStat.BlocksFree * lowerBlockSize / upperBlockSize
+				fsstat.BlocksAvailable = lowerStat.BlocksAvailable * lowerBlockSize / upperBlockSize
+			} else {
+				// Memory-backed: subtract upper's usage from lower's free space.
+				upperUsedBlocks := fsstat.Blocks - fsstat.BlocksFree
+				upperUsedBytes := upperUsedBlocks * upperBlockSize
+				lowerFreeBytes := lowerStat.BlocksFree * lowerBlockSize
+				lowerAvailBytes := lowerStat.BlocksAvailable * lowerBlockSize
+				if upperUsedBytes < lowerFreeBytes {
+					fsstat.BlocksFree = (lowerFreeBytes - upperUsedBytes) / upperBlockSize
+				} else {
+					fsstat.BlocksFree = 0
+				}
+				if upperUsedBytes < lowerAvailBytes {
+					fsstat.BlocksAvailable = (lowerAvailBytes - upperUsedBytes) / upperBlockSize
+				} else {
+					fsstat.BlocksAvailable = 0
+				}
+			}
+		}
+	}
+
 	return fsstat, nil
 }
 
