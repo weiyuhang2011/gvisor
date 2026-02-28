@@ -460,6 +460,20 @@ func (l *lineDiscipline) replicaClose() {
 	notify := l.numReplicas == 0
 	l.termiosMu.Unlock()
 	if notify {
+		// When all replicas are closed, flush the output queue's wait buffer.
+		// In Linux kernel, when the PTY slave closes, the master can only read
+		// the small amount of data already in the n_tty read buffer (up to 4096
+		// bytes) before receiving EIO. The kernel's tty flip buffer and n_tty
+		// architecture naturally limits residual data. However, gVisor's
+		// waitBuf can hold up to 131072 bytes of unprocessed data, which would
+		// need to be fully drained before EIO is returned. This causes
+		// unexpected timeouts for programs (e.g. pexpect) that expect a prompt
+		// EIO after killing the slave process.
+		//
+		// Flushing the waitBuf here ensures the master sees EIO promptly after
+		// draining the already-processed readBuf, consistent with Linux behavior.
+		// See Linux drivers/tty/pty.c:pty_close() and drivers/tty/n_tty.c:n_tty_read().
+		l.outQueue.flushWaitBuf()
 		l.masterWaiter.Notify(waiter.EventHUp)
 	}
 }

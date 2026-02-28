@@ -304,3 +304,13 @@ func (q *queue) flush() {
 	q.waitBuf = nil
 	q.waitBufLen = 0
 }
+
+// flushWaitBuf discards all data in the wait buffer. This is called when all
+// replica file descriptors are closed, to prevent the master from having to
+// drain a large amount of buffered data before receiving EIO.
+func (q *queue) flushWaitBuf() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.waitBuf = nil
+	q.waitBufLen = 0
+}
