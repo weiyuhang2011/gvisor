@@ -3,7 +3,6 @@
 import os
 import sys
 import re
-import io
 import datetime
 import argparse
 
@@ -14,7 +13,7 @@ CONTAINERD_CONFIG: str = "/etc/containerd/config.toml"
 SANDBOX_RUNTIME_CONFIG: str = "/etc/containerd/sandbox-runtime-gvisor.toml"
 RUNTIME_TYPE: str = "io.containerd.runsc.v1"
 RUNTIME_OPTS: str = "io.containerd.runsc.v1.options"
-CONFIG_SUFIX: str = ".old"
+CONFIG_SUFFIX: str = ".old"
 
 # Sandbox runtime configuration file content
 SANDBOX_RUNTIME_CONFIG_CONTENT = """binary_name = "/usr/bin/runb"
@@ -141,7 +140,7 @@ class TomlEmbededEncoder(toml.TomlEncoder):
                 retstr += (indent + qsection + " = " +
                            self.dump_inline_table(o[section]))
             else:
-                new_sec: str = section;
+                new_sec: str = section
                 if "." in section:
                     new_sec = "\"" + section + "\""
                 s, _ = self.dump_sections(o[section], sup + new_sec)
@@ -160,42 +159,70 @@ def create_sandbox_runtime_toml():
             if existing_content.strip() == SANDBOX_RUNTIME_CONFIG_CONTENT.strip():
                 print("%s is latest, leave it unchanged" % (SANDBOX_RUNTIME_CONFIG))
                 return True
-        
-        # Create the file
-        with open(SANDBOX_RUNTIME_CONFIG, 'w') as f:
+
+        # Atomic write: write to temp file first, then rename
+        suffix = datetime.datetime.now().strftime("%y%m%d_%H%M%S")
+        tmpfile = "-".join([SANDBOX_RUNTIME_CONFIG, suffix])
+        with open(tmpfile, 'w') as f:
             f.write(SANDBOX_RUNTIME_CONFIG_CONTENT)
+        os.rename(tmpfile, SANDBOX_RUNTIME_CONFIG)
         print("sandbox runtime config changes saved to %s" % (SANDBOX_RUNTIME_CONFIG))
         return True
     except Exception as e:
         print(f"Error creating {SANDBOX_RUNTIME_CONFIG}: {str(e)}")
+        if 'tmpfile' in locals() and os.path.isfile(tmpfile):
+            os.remove(tmpfile)
         return False
 
-def save_cfg(cfg: dict, path: str):  # save cfg to path
+def save_cfg(cfg: dict, path: str) -> bool:  # save cfg to path
     # tmpfile
     suffix: str = datetime.datetime.now().strftime("%y%m%d_%H%M%S")
     tmpfile: str = "-".join([path, suffix])
-    f: io.TextIOWrapper = open(tmpfile, 'w+')
-    toml.dump(cfg, f, TomlEmbededEncoder(cfg.__class__))
-    #tomli_w.dump(cfg, f)
-    f.close()
+    try:
+        with open(tmpfile, 'w+') as f:
+            toml.dump(cfg, f, TomlEmbededEncoder(cfg.__class__))
+    except Exception as e:
+        print("failed to write tmp config file %s: %s" % (tmpfile, e))
+        if os.path.isfile(tmpfile):
+            os.remove(tmpfile)
+        return False
     # oldfile
-    old_cfg: str = path+CONFIG_SUFIX
+    old_cfg: str = path+CONFIG_SUFFIX
     if os.path.isfile(old_cfg):
         os.remove(old_cfg)
-    #rename
-    os.rename(path, old_cfg)
+    try:
+        os.rename(path, old_cfg)
+    except OSError as err:
+        print("failed to backup config file %s: %s" % (path, err))
+        os.remove(tmpfile)
+        return False
     try:
         os.rename(tmpfile, path)
     except OSError as err:
-        print("failed, try to recover file", err)
-        os.rename(old_cfg, path)
-        os.remove(tmpfile)
+        print("failed to rename tmp config file, try to recover: %s" % err)
+        try:
+            os.rename(old_cfg, path)
+        except OSError as recover_err:
+            print("failed to recover config file: %s" % recover_err)
+        if os.path.isfile(tmpfile):
+            os.remove(tmpfile)
+        return False
+    return True
 
-def load_and_modify_containerd_toml(path: str) -> dict:
-    f: io.TextIOWrapper = open(path, "r")
-    cfg: dict = toml.load(f)
+def load_and_modify_containerd_toml(path: str) -> tuple:
+    try:
+        with open(path, "r") as f:
+            cfg: dict = toml.load(f)
+    except PermissionError as e:
+        print("permission denied reading %s: %s" % (path, e))
+        sys.exit(1)
+    except toml.TomlDecodeError as e:
+        print("failed to parse %s as TOML: %s" % (path, e))
+        sys.exit(1)
+    except Exception as e:
+        print("failed to read %s: %s" % (path, e))
+        sys.exit(1)
     changed: bool = False
-    f.close()
     runtimes: dict = {}
     try:
         version = cfg["version"]
@@ -203,14 +230,14 @@ def load_and_modify_containerd_toml(path: str) -> dict:
         version = 1
     if version != 2:
         print("unsupported version of containerd config, please update containerd to > v1.3.0")
-        exit(-1)
+        sys.exit(1)
     try:
         containerd_config = cfg["plugins"]["io.containerd.grpc.v1.cri"]["containerd"]
         runtimes = containerd_config["runtimes"]
     except KeyError:
-        print("no excepted config of v2 verion exist")
+        print("no expected config of v2 version exist")
         print("try 'containerd config dump >/etc/containerd/config.toml' and rerun this script")
-        exit(-1)
+        sys.exit(1)
 
     # Check if any runtime needs to be added or updated
     for runtime_name, runtime_config in runsc_runtimes.items():
@@ -234,7 +261,7 @@ if __name__ == "__main__":
     
     if not create_sandbox_runtime_toml():
         print("Failed to create sandbox runtime toml")
-        exit(1)
+        sys.exit(1)
     
     if not os.path.isfile(args.containerd_config):
         print("No %s found, aborting" % (args.containerd_config))
@@ -242,7 +269,9 @@ if __name__ == "__main__":
     
     cfg, changed = load_and_modify_containerd_toml(args.containerd_config)
     if changed:
-        save_cfg(cfg, args.containerd_config)
+        if not save_cfg(cfg, args.containerd_config):
+            print("Failed to save containerd config")
+            sys.exit(1)
         print("containerd config changes saved to %s" % (args.containerd_config))
     else:
         print("%s is latest, leave it unchanged" % (args.containerd_config))
