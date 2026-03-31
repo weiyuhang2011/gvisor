@@ -151,6 +151,11 @@ class TomlEmbededEncoder(toml.TomlEncoder):
 
 # --- from https://github.com/uiri/toml/blob/master/toml/encoder.py end
 def create_sandbox_runtime_toml():
+    """Create or update sandbox-runtime-gvisor.toml.
+
+    Returns:
+        (success: bool, changed: bool)
+    """
     try:
         # Check if file already exists and has correct content
         if os.path.isfile(SANDBOX_RUNTIME_CONFIG):
@@ -158,7 +163,7 @@ def create_sandbox_runtime_toml():
                 existing_content = f.read()
             if existing_content.strip() == SANDBOX_RUNTIME_CONFIG_CONTENT.strip():
                 print("%s is latest, leave it unchanged" % (SANDBOX_RUNTIME_CONFIG))
-                return True
+                return True, False
 
         # Atomic write: write to temp file first, then rename
         suffix = datetime.datetime.now().strftime("%y%m%d_%H%M%S")
@@ -167,12 +172,12 @@ def create_sandbox_runtime_toml():
             f.write(SANDBOX_RUNTIME_CONFIG_CONTENT)
         os.rename(tmpfile, SANDBOX_RUNTIME_CONFIG)
         print("sandbox runtime config changes saved to %s" % (SANDBOX_RUNTIME_CONFIG))
-        return True
+        return True, True
     except Exception as e:
         print(f"Error creating {SANDBOX_RUNTIME_CONFIG}: {str(e)}")
         if 'tmpfile' in locals() and os.path.isfile(tmpfile):
             os.remove(tmpfile)
-        return False
+        return False, False
 
 def save_cfg(cfg: dict, path: str) -> bool:  # save cfg to path
     # tmpfile
@@ -209,6 +214,21 @@ def save_cfg(cfg: dict, path: str) -> bool:  # save cfg to path
         return False
     return True
 
+def _is_subset(expected: dict, actual: dict) -> bool:
+    """Check if all keys/values in expected exist and match in actual (recursive)."""
+    for key, value in expected.items():
+        if key not in actual:
+            return False
+        if isinstance(value, dict) and isinstance(actual[key], dict):
+            if not _is_subset(value, actual[key]):
+                return False
+        elif isinstance(value, list) and isinstance(actual[key], list):
+            if sorted(str(v) for v in value) != sorted(str(v) for v in actual[key]):
+                return False
+        elif actual[key] != value:
+            return False
+    return True
+
 def load_and_modify_containerd_toml(path: str) -> tuple:
     try:
         with open(path, "r") as f:
@@ -239,18 +259,21 @@ def load_and_modify_containerd_toml(path: str) -> tuple:
         print("try 'containerd config dump >/etc/containerd/config.toml' and rerun this script")
         sys.exit(1)
 
-    # Check if any runtime needs to be added or updated
+    # Check if any runtime needs to be added or updated.
+    # Use subset matching: only check if the target fields are correctly set,
+    # because 'containerd config dump' adds many extra default fields that
+    # we don't care about (e.g. base_runtime_spec, cni_conf_dir, etc.).
     for runtime_name, runtime_config in runsc_runtimes.items():
         if runtime_name not in runtimes:
             # Runtime doesn't exist, need to add it
             changed = True
             runtimes[runtime_name] = runtime_config
         else:
-            # Runtime exists, check if configuration is different
-            existing_runtime_config = runtimes[runtime_name]
-            if existing_runtime_config != runtime_config:
+            # Runtime exists, check if our target fields match
+            existing = runtimes[runtime_name]
+            if not _is_subset(runtime_config, existing):
                 changed = True
-                runtimes[runtime_name] = runtime_config
+                existing.update(runtime_config)
 
     return cfg, changed
 
@@ -259,7 +282,8 @@ if __name__ == "__main__":
     parser.add_argument('--containerd-config', type=str, help="config path, default: " + CONTAINERD_CONFIG, nargs = '?', default = CONTAINERD_CONFIG)
     args = parser.parse_args()
     
-    if not create_sandbox_runtime_toml():
+    success, sandbox_changed = create_sandbox_runtime_toml()
+    if not success:
         print("Failed to create sandbox runtime toml")
         sys.exit(1)
     
@@ -267,11 +291,17 @@ if __name__ == "__main__":
         print("No %s found, aborting" % (args.containerd_config))
         sys.exit(1)
     
-    cfg, changed = load_and_modify_containerd_toml(args.containerd_config)
-    if changed:
+    cfg, containerd_changed = load_and_modify_containerd_toml(args.containerd_config)
+    if containerd_changed:
         if not save_cfg(cfg, args.containerd_config):
             print("Failed to save containerd config")
             sys.exit(1)
         print("containerd config changes saved to %s" % (args.containerd_config))
     else:
         print("%s is latest, leave it unchanged" % (args.containerd_config))
+    
+    # Only containerd config changes require a restart.
+    # sandbox-runtime-gvisor.toml is read by the shim at container creation time,
+    # not at containerd startup, so its changes take effect without a restart.
+    if containerd_changed:
+        print("RESTART_NEEDED")
