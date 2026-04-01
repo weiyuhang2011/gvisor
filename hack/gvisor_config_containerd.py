@@ -11,14 +11,28 @@ from toml.decoder import InlineTableDict
 
 CONTAINERD_CONFIG: str = "/etc/containerd/config.toml"
 SANDBOX_RUNTIME_CONFIG: str = "/etc/containerd/sandbox-runtime-gvisor.toml"
+SANDBOX_RUNTIME_GPU_CONFIG: str = "/etc/containerd/sandbox-runtime-gvisor-gpu.toml"
 RUNTIME_TYPE: str = "io.containerd.runsc.v1"
 RUNTIME_OPTS: str = "io.containerd.runsc.v1.options"
 CONFIG_SUFFIX: str = ".old"
 
-# Sandbox runtime configuration file content
+# Sandbox runtime configuration file content (CPU-only gVisor)
 SANDBOX_RUNTIME_CONFIG_CONTENT = """binary_name = "/usr/bin/runb"
 [runsc_config]
   platform = "systrap"
+  allow-flag-override = "true"
+  net-raw = "true"
+  allow-suid = "true"
+  file-access = "exclusive"
+  file-access-mounts = "exclusive"
+"""
+
+# Sandbox runtime configuration file content with nvproxy (GPU + gVisor)
+SANDBOX_RUNTIME_GPU_CONFIG_CONTENT = """binary_name = "/usr/bin/runb"
+[runsc_config]
+  platform = "systrap"
+  nvproxy = "true"
+  nvproxy-docker = "true"
   allow-flag-override = "true"
   net-raw = "true"
   allow-suid = "true"
@@ -35,6 +49,20 @@ runsc_runtimes = {
             "ConfigPath" : SANDBOX_RUNTIME_CONFIG
         },
     },
+    "sandbox-runtime-gvisor-gpu": {
+        "runtime_type" : RUNTIME_TYPE,
+        "pod_annotations": ["*", "*/*"],
+        "options": {
+            "TypeUrl" : RUNTIME_OPTS,
+            "ConfigPath" : SANDBOX_RUNTIME_GPU_CONFIG
+        },
+    },
+}
+
+# Map of runtime config file path to its expected content
+runsc_runtime_configs = {
+    SANDBOX_RUNTIME_CONFIG: SANDBOX_RUNTIME_CONFIG_CONTENT,
+    SANDBOX_RUNTIME_GPU_CONFIG: SANDBOX_RUNTIME_GPU_CONFIG_CONTENT,
 }
 
 # --- from https://github.com/uiri/toml/blob/master/toml/encoder.py
@@ -150,31 +178,38 @@ class TomlEmbededEncoder(toml.TomlEncoder):
         return (retstr, retdict)
 
 # --- from https://github.com/uiri/toml/blob/master/toml/encoder.py end
-def create_sandbox_runtime_toml():
-    """Create or update sandbox-runtime-gvisor.toml.
+def create_sandbox_runtime_toml(config_path, config_content):
+    """Create or update a sandbox runtime shim configuration file.
+
+    Idempotent: skips write if existing file content matches.
+    Uses atomic write (temp file + rename) to avoid partial writes.
+
+    Args:
+        config_path: Absolute path to the shim toml file.
+        config_content: Expected file content string.
 
     Returns:
         (success: bool, changed: bool)
     """
     try:
         # Check if file already exists and has correct content
-        if os.path.isfile(SANDBOX_RUNTIME_CONFIG):
-            with open(SANDBOX_RUNTIME_CONFIG, 'r') as f:
+        if os.path.isfile(config_path):
+            with open(config_path, 'r') as f:
                 existing_content = f.read()
-            if existing_content.strip() == SANDBOX_RUNTIME_CONFIG_CONTENT.strip():
-                print("%s is latest, leave it unchanged" % (SANDBOX_RUNTIME_CONFIG))
+            if existing_content.strip() == config_content.strip():
+                print("%s is latest, leave it unchanged" % (config_path))
                 return True, False
 
         # Atomic write: write to temp file first, then rename
         suffix = datetime.datetime.now().strftime("%y%m%d_%H%M%S")
-        tmpfile = "-".join([SANDBOX_RUNTIME_CONFIG, suffix])
+        tmpfile = "-".join([config_path, suffix])
         with open(tmpfile, 'w') as f:
-            f.write(SANDBOX_RUNTIME_CONFIG_CONTENT)
-        os.rename(tmpfile, SANDBOX_RUNTIME_CONFIG)
-        print("sandbox runtime config changes saved to %s" % (SANDBOX_RUNTIME_CONFIG))
+            f.write(config_content)
+        os.rename(tmpfile, config_path)
+        print("sandbox runtime config changes saved to %s" % (config_path))
         return True, True
     except Exception as e:
-        print(f"Error creating {SANDBOX_RUNTIME_CONFIG}: {str(e)}")
+        print("Error creating %s: %s" % (config_path, str(e)))
         if 'tmpfile' in locals() and os.path.isfile(tmpfile):
             os.remove(tmpfile)
         return False, False
@@ -282,10 +317,14 @@ if __name__ == "__main__":
     parser.add_argument('--containerd-config', type=str, help="config path, default: " + CONTAINERD_CONFIG, nargs = '?', default = CONTAINERD_CONFIG)
     args = parser.parse_args()
     
-    success, sandbox_changed = create_sandbox_runtime_toml()
-    if not success:
-        print("Failed to create sandbox runtime toml")
-        sys.exit(1)
+    sandbox_changed = False
+    for cfg_path, cfg_content in runsc_runtime_configs.items():
+        success, changed = create_sandbox_runtime_toml(cfg_path, cfg_content)
+        if not success:
+            print("Failed to create sandbox runtime toml: %s" % cfg_path)
+            sys.exit(1)
+        if changed:
+            sandbox_changed = True
     
     if not os.path.isfile(args.containerd_config):
         print("No %s found, aborting" % (args.containerd_config))

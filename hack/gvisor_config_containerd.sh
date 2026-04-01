@@ -90,3 +90,4 @@ ctr -n k8s.io run \
 # Always apply config files (idempotent when unchanged).
 mv "${temp_dir_name}/config.toml" /etc/containerd/
 mv "${temp_dir_name}/sandbox-runtime-gvisor.toml" /etc/containerd/
+mv "${temp_dir_name}/sandbox-runtime-gvisor-gpu.toml" /etc/containerd/
