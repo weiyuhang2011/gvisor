@@ -2,6 +2,16 @@
 
 set -ex
 
+# Parse arguments.
+NO_DOCKER=false
+for arg in "$@"; do
+  case "$arg" in
+    --no-docker)
+      NO_DOCKER=true
+      ;;
+  esac
+done
+
 VERSION=$(git describe --dirty --always --tags | sed 's/-/./g')
 BASEDIR=$(dirname "$0")
 BUILDPATH=${BASEDIR}/build
@@ -47,5 +57,7 @@ rpmbuild --define "debug_package %{nil}" --define "__os_install_post %{nil}" --d
 cp ${temp_dir_name}/RPMS/x86_64/* .
 
 # Docker build.
-docker build --network=host -t "${INSTALLER_IMAGE}" -f ${BASEDIR}/Dockerfile.installer .
-docker push ${INSTALLER_IMAGE}
+if [[ "${NO_DOCKER}" != "true" ]]; then
+  docker build --network=host -t "${INSTALLER_IMAGE}" -f ${BASEDIR}/Dockerfile.installer .
+  docker push ${INSTALLER_IMAGE}
+fi
