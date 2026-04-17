@@ -82,6 +82,16 @@ func (s *createdState) transition(transition stateTransition) {
 	}
 }
 
+// forceStop closes IO, sets the exit code, and transitions to stopped state.
+func (s *createdState) forceStop() {
+	// p.io is nil when the process was created with a terminal.
+	if s.p.io != nil {
+		s.p.io.Close()
+	}
+	s.p.setExited(InternalErrorCode)
+	s.transition(stopped)
+}
+
 func (s *createdState) Start(ctx context.Context, restoreConf *extension.RestoreConfig) error {
 	if err := s.p.start(ctx, restoreConf); err != nil {
 		// Containerd doesn't allow deleting container in created state.
@@ -91,12 +101,7 @@ func (s *createdState) Start(ctx context.Context, restoreConf *extension.Restore
 		// To work around that, we treat non-root container in start/restore
 		// failure state as stopped.
 		if !s.p.Sandbox {
-			// p.io is nil when the process was created with a terminal.
-			if s.p.io != nil {
-				s.p.io.Close()
-			}
-			s.p.setExited(InternalErrorCode)
-			s.transition(stopped)
+			s.forceStop()
 		}
 		return err
 	}
@@ -113,7 +118,27 @@ func (s *createdState) Delete(ctx context.Context) error {
 }
 
 func (s *createdState) Kill(ctx context.Context, sig uint32, all bool) error {
-	return s.p.kill(ctx, sig, all)
+	switch unix.Signal(sig) {
+	case unix.SIGKILL, unix.SIGTERM:
+		if s.p.Sandbox {
+			// Root container: sandbox process exists, deliver signal via runsc kill.
+			if err := s.p.kill(ctx, sig, all); err != nil {
+				// Sandbox may have already exited; check and transition if stopped.
+				if state, serr := s.p.state(ctx); serr == nil && state == statusStopped {
+					s.forceStop()
+					return nil
+				}
+				return err
+			}
+			return nil
+		}
+		// Sub-container: no process to signal (exec.tg == nil), transition
+		// directly to stopped so containerd can proceed with cleanup.
+		s.forceStop()
+		return nil
+	default:
+		return s.p.kill(ctx, sig, all)
+	}
 }
 
 func (s *createdState) SetExited(status int) {

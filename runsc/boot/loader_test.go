@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -381,6 +382,74 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	// A second trigger while the release is pending doesn't add a release.
 	l.releaseStartupHeapWhenIdle()
 	expectOneStartupHeapRelease(t, released)
+}
+
+func TestRootContainerCreatedSignalExitsSandbox(t *testing.T) {
+	// Run the signal path in a subprocess because sandbox termination exits the caller.
+	if sig := os.Getenv("GVISOR_TEST_ROOT_CREATED_SIGNAL"); sig != "" {
+		l, cleanup, err := createLoader(testConfig(), testSpec())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "createLoader: %v\n", err)
+			os.Exit(2)
+		}
+		defer cleanup()
+
+		var signo int32
+		switch sig {
+		case "SIGTERM":
+			signo = int32(linux.SIGTERM)
+		case "SIGKILL":
+			signo = int32(linux.SIGKILL)
+		default:
+			fmt.Fprintf(os.Stderr, "unknown signal %q\n", sig)
+			os.Exit(3)
+		}
+
+		if err := l.signal(l.sandboxID, 0, signo, sentryapi.DeliverToProcess); err != nil {
+			fmt.Fprintf(os.Stderr, "signal: %v\n", err)
+			os.Exit(4)
+		}
+		fmt.Fprintln(os.Stderr, "signal returned unexpectedly")
+		os.Exit(5)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		sig      string
+		signo    int32
+		wantExit int
+	}{
+		{
+			name:     "sigterm",
+			sig:      "SIGTERM",
+			signo:    int32(linux.SIGTERM),
+			wantExit: 128 + int(linux.SIGTERM),
+		},
+		{
+			name:     "sigkill",
+			sig:      "SIGKILL",
+			signo:    int32(linux.SIGKILL),
+			wantExit: 128 + int(linux.SIGKILL),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The helper should be terminated by the sandbox exit path, not return normally.
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRootContainerCreatedSignalExitsSandbox$")
+			cmd.Env = append(os.Environ(), "GVISOR_TEST_ROOT_CREATED_SIGNAL="+tc.sig)
+
+			err := cmd.Run()
+			if err == nil {
+				t.Fatal("helper exited successfully, want sandbox termination")
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("helper error = %T(%v), want *exec.ExitError", err, err)
+			}
+			if got, want := exitErr.ExitCode(), tc.wantExit; got != want {
+				t.Fatalf("helper exit code = %d, want %d", got, want)
+			}
+		})
+	}
 }
 
 // Test that network=host with raw sockets enabled requires CAP_NET_RAW on the
