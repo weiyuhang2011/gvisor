@@ -239,7 +239,8 @@ func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
 	if err := st.Load(path); err != nil {
 		return shim.StopStatus{}, err
 	}
-	r := proc.NewRunsc(st.Options.Root, path, ns, st.Options.BinaryName, nil, nil)
+
+	r := proc.NewRunsc(st.Options.Root, path, ns, st.Options.BinaryName, st.Options.RunscConfig, nil)
 
 	var stopErr error
 	if err := r.Delete(ctx, id, &runsccmd.DeleteOpts{
