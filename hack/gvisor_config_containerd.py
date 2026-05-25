@@ -115,7 +115,7 @@ class TomlEmbededEncoder(toml.TomlEncoder):
                 if isinstance(a, dict):
                     arrayoftables = True
         if arrayoftables:
-            arraystr = self.dump_table_array(self, o, sup, qsection)
+            arraystr = self.dump_table_array(o, sup, qsection)
         else:
             if o is not None:
                 retstr = (indent + qsection + " = " +
