@@ -38,6 +38,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
@@ -528,6 +529,27 @@ func (fs *filesystem) statFS() linux.Statfs {
 		BlockSize:    int64(hostarch.PageSize),
 		FragmentSize: int64(hostarch.PageSize),
 		NameLength:   linux.NAME_MAX,
+	}
+
+	// For disk-backed tmpfs without an explicit size=, report the host
+	// filesystem's capacity instead of the unbounded tmpfs sentinel. This
+	// matches overlayfs's use of the upper layer's real statfs while
+	// preserving TMPFS_MAGIC for mount-type consistency.
+	if fs.mf != nil && fs.mf.IsDiskBacked() &&
+		fs.maxSizeInPages == math.MaxInt64/uint64(hostarch.PageSize) {
+		var hostStat unix.Statfs_t
+		if err := unix.Fstatfs(fs.mf.FD(), &hostStat); err == nil && hostStat.Bsize > 0 {
+			// Convert host fs's block counts (in host BlockSize) to tmpfs
+			// PageSize-based block counts so BlockSize stays PageSize.
+			hostBs := uint64(hostStat.Bsize)
+			pageBs := uint64(hostarch.PageSize)
+			st.Blocks = hostStat.Blocks * hostBs / pageBs
+			st.BlocksFree = hostStat.Bfree * hostBs / pageBs
+			st.BlocksAvailable = hostStat.Bavail * hostBs / pageBs
+			return st
+		}
+		// On fstatfs error, fall through to the legacy path (better to report
+		// 8EB than to fail statfs entirely).
 	}
 
 	// If size is set for tmpfs return set values.
