@@ -82,12 +82,23 @@ func (c *memoryController) Clone() controller {
 
 // AddControlFiles implements controller.AddControlFiles.
 func (c *memoryController) AddControlFiles(ctx context.Context, creds *auth.Credentials, cg *cgroupInode, contents map[string]kernfs.Inode) {
-	c.memCg = &memoryCgroup{cg}
-	contents["memory.usage_in_bytes"] = c.fs.newControllerFile(ctx, creds, &memoryUsageInBytesData{memCg: &memoryCgroup{cg}}, true)
+	memCg := &memoryCgroup{cg}
+	c.memCg = memCg
+	contents["memory.usage_in_bytes"] = c.fs.newControllerFile(ctx, creds, &memoryUsageInBytesData{memCg: memCg}, true)
+	// memory.max_usage_in_bytes, memory.failcnt, memory.oom_control and
+	// memory.use_hierarchy are compatibility stubs required by Docker /
+	// containerd / runc libcontainer cgroup v1 stats parsers. gVisor does
+	// not maintain a high-water mark, OOM accounting or memcg hierarchy
+	// reclaim, so these files report fixed values.
+	contents["memory.max_usage_in_bytes"] = c.fs.newControllerFile(ctx, creds, &memoryUsageInBytesData{memCg: memCg}, true)
+	contents["memory.failcnt"] = c.fs.newStaticControllerFile(ctx, creds, linux.FileMode(0644), "0\n")
 	contents["memory.limit_in_bytes"] = c.fs.newStubControllerFile(ctx, creds, &c.limitBytes, true)
 	contents["memory.soft_limit_in_bytes"] = c.fs.newStubControllerFile(ctx, creds, &c.softLimitBytes, true)
 	contents["memory.move_charge_at_immigrate"] = c.fs.newStubControllerFile(ctx, creds, &c.moveChargeAtImmigrate, true)
+	contents["memory.oom_control"] = c.fs.newStaticControllerFile(ctx, creds, linux.FileMode(0644), "oom_kill_disable 0\nunder_oom 0\noom_kill 0\n")
+	contents["memory.use_hierarchy"] = c.fs.newStaticControllerFile(ctx, creds, linux.FileMode(0644), "1\n")
 	contents["memory.pressure_level"] = c.fs.newStaticControllerFile(ctx, creds, linux.FileMode(0644), fmt.Sprintf("%d\n", c.pressureLevel))
+	contents["memory.stat"] = c.fs.newControllerFile(ctx, creds, &memoryStatData{memCg: memCg, limitBytes: &c.limitBytes}, true)
 }
 
 // Enter implements controller.Enter.
@@ -134,13 +145,25 @@ func (memCg *memoryCgroup) collectMemCgIDs(memCgIDs map[uint32]struct{}) {
 
 // Returns the memory usage for all cgroup ids in memCgIDs.
 func getUsage(k *kernel.Kernel, memCgIDs map[uint32]struct{}) uint64 {
+	_, totalBytes := getUsageStats(k, memCgIDs)
+	return totalBytes
+}
+
+// Returns memory usage stats for all cgroup ids in memCgIDs.
+func getUsageStats(k *kernel.Kernel, memCgIDs map[uint32]struct{}) (usage.MemoryStats, uint64) {
 	k.MemoryFile().UpdateUsage(memCgIDs)
+	var totalStats usage.MemoryStats
 	var totalBytes uint64
 	for id := range memCgIDs {
-		_, bytes := usage.MemoryAccounting.CopyPerCg(id)
+		stats, bytes := usage.MemoryAccounting.CopyPerCg(id)
+		totalStats.Anonymous += stats.Anonymous
+		totalStats.PageCache += stats.PageCache
+		totalStats.Tmpfs += stats.Tmpfs
+		totalStats.Mapped += stats.Mapped
+		totalStats.Ramdiskfs += stats.Ramdiskfs
 		totalBytes += bytes
 	}
-	return totalBytes
+	return totalStats, totalBytes
 }
 
 // +stateify savable
@@ -156,5 +179,58 @@ func (d *memoryUsageInBytesData) Generate(ctx context.Context, buf *bytes.Buffer
 	d.memCg.collectMemCgIDs(memCgIDs)
 	totalBytes := getUsage(k, memCgIDs)
 	fmt.Fprintf(buf, "%d\n", totalBytes)
+	return nil
+}
+
+// +stateify savable
+type memoryStatData struct {
+	memCg      *memoryCgroup
+	limitBytes *atomicbitops.Int64
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *memoryStatData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	k := kernel.KernelFromContext(ctx)
+
+	memCgIDs := make(map[uint32]struct{})
+	d.memCg.collectMemCgIDs(memCgIDs)
+	stats, totalBytes := getUsageStats(k, memCgIDs)
+	cache := stats.PageCache + stats.Tmpfs + stats.Mapped + stats.Ramdiskfs
+	anon := stats.Anonymous
+	limit := uint64(d.limitBytes.Load())
+
+	fmt.Fprintf(buf, "cache %d\n", cache)
+	fmt.Fprintf(buf, "rss %d\n", anon)
+	fmt.Fprintf(buf, "rss_huge 0\n")
+	fmt.Fprintf(buf, "mapped_file %d\n", stats.Mapped)
+	fmt.Fprintf(buf, "dirty 0\n")
+	fmt.Fprintf(buf, "writeback 0\n")
+	fmt.Fprintf(buf, "pgpgin 0\n")
+	fmt.Fprintf(buf, "pgpgout 0\n")
+	fmt.Fprintf(buf, "pgfault 0\n")
+	fmt.Fprintf(buf, "pgmajfault 0\n")
+	fmt.Fprintf(buf, "inactive_anon 0\n")
+	fmt.Fprintf(buf, "active_anon %d\n", anon)
+	fmt.Fprintf(buf, "inactive_file 0\n")
+	fmt.Fprintf(buf, "active_file %d\n", cache)
+	fmt.Fprintf(buf, "unevictable 0\n")
+	fmt.Fprintf(buf, "hierarchical_memory_limit %d\n", limit)
+	fmt.Fprintf(buf, "hierarchical_memsw_limit %d\n", limit)
+	fmt.Fprintf(buf, "total_cache %d\n", cache)
+	fmt.Fprintf(buf, "total_rss %d\n", anon)
+	fmt.Fprintf(buf, "total_rss_huge 0\n")
+	fmt.Fprintf(buf, "total_mapped_file %d\n", stats.Mapped)
+	fmt.Fprintf(buf, "total_dirty 0\n")
+	fmt.Fprintf(buf, "total_writeback 0\n")
+	fmt.Fprintf(buf, "total_pgpgin 0\n")
+	fmt.Fprintf(buf, "total_pgpgout 0\n")
+	fmt.Fprintf(buf, "total_pgfault 0\n")
+	fmt.Fprintf(buf, "total_pgmajfault 0\n")
+	fmt.Fprintf(buf, "total_inactive_anon 0\n")
+	fmt.Fprintf(buf, "total_active_anon %d\n", anon)
+	fmt.Fprintf(buf, "total_inactive_file 0\n")
+	fmt.Fprintf(buf, "total_active_file %d\n", cache)
+	fmt.Fprintf(buf, "total_unevictable 0\n")
+	fmt.Fprintf(buf, "total_usage %d\n", totalBytes)
 	return nil
 }

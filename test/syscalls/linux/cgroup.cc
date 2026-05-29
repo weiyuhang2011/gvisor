@@ -574,6 +574,50 @@ TEST(MemoryCgroup, MemoryUsageInBytes) {
   EXPECT_GE(usage, 0);
 }
 
+TEST(MemoryCgroup, DockerStatsControlFiles) {
+  SKIP_IF(!CgroupsAvailable());
+
+  Cgroup c = Cgroup::RootCgroup("/sys/fs/cgroup/memory");
+
+  // Files required by Docker / containerd / runc libcontainer cgroup v1
+  // stats parsers must exist and parse on both Linux and gVisor.
+  EXPECT_THAT(c.ReadIntegerControlFile("memory.usage_in_bytes"),
+              IsPosixErrorOkAndHolds(Ge(0)));
+  EXPECT_THAT(c.ReadIntegerControlFile("memory.max_usage_in_bytes"),
+              IsPosixErrorOkAndHolds(Ge(0)));
+  EXPECT_THAT(c.ReadIntegerControlFile("memory.failcnt"),
+              IsPosixErrorOkAndHolds(Ge(0)));
+  EXPECT_THAT(c.ReadIntegerControlFile("memory.limit_in_bytes"),
+              IsPosixErrorOkAndHolds(Ge(0)));
+  EXPECT_THAT(c.ReadIntegerControlFile("memory.use_hierarchy"),
+              IsPosixErrorOkAndHolds(Ge(0)));
+
+  const std::string stat =
+      ASSERT_NO_ERRNO_AND_VALUE(c.ReadControlFile("memory.stat"));
+  EXPECT_THAT(stat, HasSubstr("cache "));
+  EXPECT_THAT(stat, HasSubstr("rss "));
+  EXPECT_THAT(stat, HasSubstr("total_cache "));
+  EXPECT_THAT(stat, HasSubstr("total_rss "));
+  EXPECT_THAT(stat, HasSubstr("hierarchical_memory_limit "));
+
+  const std::string oom_control =
+      ASSERT_NO_ERRNO_AND_VALUE(c.ReadControlFile("memory.oom_control"));
+  EXPECT_THAT(oom_control, HasSubstr("oom_kill_disable "));
+  EXPECT_THAT(oom_control, HasSubstr("under_oom "));
+
+  // gVisor exposes fixed compatibility stubs for these counters; on native
+  // Linux their values depend on host history and may legitimately be
+  // non-zero (e.g. oom_kill increments after any host OOM, failcnt
+  // increments after any limit hit).
+  if (IsRunningOnGvisor()) {
+    EXPECT_THAT(c.ReadIntegerControlFile("memory.failcnt"),
+                IsPosixErrorOkAndHolds(0));
+    EXPECT_THAT(oom_control, HasSubstr("oom_kill_disable 0"));
+    EXPECT_THAT(oom_control, HasSubstr("under_oom 0"));
+    EXPECT_THAT(oom_control, HasSubstr("oom_kill 0"));
+  }
+}
+
 TEST(CPUCgroup, ControlFilesHaveDefaultValues) {
   SKIP_IF(!CgroupsAvailable());
 
