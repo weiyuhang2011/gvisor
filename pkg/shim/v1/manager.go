@@ -113,6 +113,21 @@ func resolveGrouping(id string, annotations map[string]string) string {
 	return id
 }
 
+func writeLegacyBootstrapAndExit(address string) (shim.BootstrapParams, error) {
+	// containerd v2 SDK encodes the 'start' subcommand stdout as JSON
+	// (v2.0~v2.2) or protobuf (v2.3+), but containerd 1.6.x dials stdout as
+	// a plain socket path. Emit the legacy plain-string format ourselves and
+	// exit before the SDK serializer runs. Plain-string is the only protocol
+	// accepted by 1.6.x and is preserved as a fallback on v2.0+. The
+	// long-running shim daemon is already forked off with Setpgid=true, so this
+	// exit only terminates the transient 'start' helper.
+	if _, err := fmt.Fprint(os.Stdout, address); err != nil {
+		return shim.BootstrapParams{}, err
+	}
+	os.Exit(0)
+	return shim.BootstrapParams{Version: 2, Address: address, Protocol: "ttrpc"}, nil
+}
+
 // Start implements shim.Manager.Start.
 func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (shim.BootstrapParams, error) {
 	grouping := id
@@ -154,7 +169,7 @@ func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (sh
 			if err := writeAddress("address", address); err != nil {
 				return shim.BootstrapParams{}, fmt.Errorf("write existing socket for shim: %w", err)
 			}
-			return shim.BootstrapParams{Version: 2, Address: address, Protocol: "ttrpc"}, nil
+			return writeLegacyBootstrapAndExit(address)
 		}
 		if err := shim.RemoveSocket(address); err != nil {
 			return shim.BootstrapParams{}, fmt.Errorf("remove pre-existing socket: %w", err)
@@ -202,7 +217,7 @@ func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (sh
 		return shim.BootstrapParams{}, fmt.Errorf("failed to set OOM Score on shim: %w", err)
 	}
 	cu.Release()
-	return shim.BootstrapParams{Version: 2, Address: address, Protocol: "ttrpc"}, nil
+	return writeLegacyBootstrapAndExit(address)
 }
 
 // Stop implements shim.Manager.Stop.
