@@ -277,6 +277,15 @@ func UpdateVolumeAnnotations(s *specs.Spec) (bool, error) {
 							continue
 						}
 					}
+					// Volumes carrying a share annotation are pod mount hints, fully
+					// managed by runsc: setGoferMountConfs picks the overlay medium
+					// and prepareMounts flips bind->tmpfs only after the filestore FD
+					// is wired up. Changing the type to tmpfs here makes HasMountConfig
+					// fail, dropping the whole gofer/filestore path so a self-backed
+					// tmpfs silently degrades to in-memory. Leave it as bind.
+					if _, ok := s.Annotations[volumeShareKey(volume)]; ok {
+						continue
+					}
 					// Container mount type must match the mount type specified by
 					// admission controller. See note about EmptyDir.
 					if specutils.ChangeMountType(&s.Mounts[i], v) {
