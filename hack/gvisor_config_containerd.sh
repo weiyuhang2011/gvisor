@@ -43,6 +43,60 @@ pull_image() {
     die 1 "Failed to pull image ${image} after ${max_retries} attempts."
 }
 
+# Extract the kubelet --root-dir value from a stream of shell-like text.
+# Reads stdin (already comment-stripped, space-separated), prints the last
+# match (later drop-ins / overrides win) or nothing.
+extract_root_dir() {
+    grep -oE -- '--root-dir[=[:space:]]+[^[:space:]"'\'']+' \
+        | tail -1 \
+        | sed -E 's/--root-dir[=[:space:]]+//'
+}
+
+# Detect the kubelet root directory (the value of kubelet --root-dir).
+# Priority: systemd unit + drop-ins -> direct unit files -> kubelet process.
+# Prints the detected dir, or nothing if kubelet uses the default.
+detect_kubelet_root_dir() {
+    local dir=""
+
+    # 1. systemd config: `systemctl cat` merges kubelet.service and its
+    #    drop-ins (e.g. .../kubelet.service.d/10-kubeadm.conf) in override order.
+    #    --root-dir may sit directly in ExecStart or inside an Environment= var
+    #    (e.g. KUBELET_EXTRA_ARGS); comment stripping drops commented samples.
+    #    Also follow EnvironmentFile=- directives to catch root-dir hidden behind
+    #    variable expansion (e.g. ROOT_DIR="--root-dir=/data1/kubelet").
+    if command -v systemctl >/dev/null 2>&1; then
+        unit_text=$(systemctl cat kubelet 2>/dev/null | sed 's/#.*//')
+        dir=$(echo "${unit_text}" | extract_root_dir)
+        if [ -z "${dir}" ]; then
+            for envf in $(echo "${unit_text}" | sed -n 's/^EnvironmentFile=-//p' | tr -d '"'); do
+                [ -f "${envf}" ] && dir=$(sed 's/#.*//' "${envf}" | extract_root_dir) && break
+            done
+        fi
+    fi
+
+    # 2. Fallback: read the unit and drop-in files directly (systemctl absent).
+    if [ -z "${dir}" ]; then
+        dir=$(cat /usr/lib/systemd/system/kubelet.service \
+                  /etc/systemd/system/kubelet.service \
+                  /usr/lib/systemd/system/kubelet.service.d/*.conf \
+                  /etc/systemd/system/kubelet.service.d/*.conf \
+                  /etc/kubernetes/kubelet 2>/dev/null \
+              | sed 's/#.*//' | extract_root_dir)
+    fi
+
+    # 3. Last resort: the running kubelet's cmdline holds the effective value
+    #    (systemd has already expanded any Environment= variables).
+    if [ -z "${dir}" ]; then
+        local pid
+        pid=$(pgrep -x kubelet 2>/dev/null | head -1)
+        if [ -n "${pid}" ] && [ -r "/proc/${pid}/cmdline" ]; then
+            dir=$(tr '\0' ' ' < "/proc/${pid}/cmdline" | extract_root_dir)
+        fi
+    fi
+
+    echo "${dir}"
+}
+
 temp_dir_name=$(mktemp_or_die -d /tmp/gvisor-install.XXXXXXXX)
 trap "rm -rf ${temp_dir_name}" EXIT HUP TERM
 # do NOT redirect dump output to /etc/containerd/config.toml, the final content will be modified to the default
@@ -75,6 +129,17 @@ cleanup_stale_containers
 
 installer_name="gvisor-installer-$(date +%s)-$$"
 
+# Detect the kubelet root dir on the host (the installer container cannot see
+# the host's systemd/kubelet) and pass it to the in-container Python script.
+kubelet_root_dir=$(detect_kubelet_root_dir)
+kubelet_args=()
+if [ -n "${kubelet_root_dir}" ]; then
+    echo "Detected kubelet root dir: ${kubelet_root_dir}"
+    kubelet_args=(--kubelet-root-dir "${kubelet_root_dir}")
+else
+    echo "kubelet root dir not detected, shim will use the default /var/lib/kubelet"
+fi
+
 # Run the installer container.
 # Exit codes: 0 = success, non-zero = error.
 # The Python script prints "RESTART_NEEDED" to stdout when config is modified.
@@ -84,7 +149,7 @@ ctr -n k8s.io run \
   type=bind,src="${temp_dir_name}",dst=/etc/containerd,options=rbind:rw \
   INSTALLER_IMAGE \
   "${installer_name}" \
-  python3 /gvisor_config_containerd.py "$@" \
+  python3 /gvisor_config_containerd.py "${kubelet_args[@]}" "$@" \
   || die 1 "gvisor config installer failed."
 
 # Always apply config files (idempotent when unchanged).

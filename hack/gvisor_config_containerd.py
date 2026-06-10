@@ -315,14 +315,33 @@ def load_and_modify_containerd_toml(path: str) -> tuple:
 
     return cfg, changed
 
+def render_runtime_config(content: str, kubelet_root_dir: str) -> str:
+    """Inject `kubelet_root_dir` into a shim config's top-level keys.
+
+    The key must precede the [runsc_config] table to stay valid TOML, so we
+    insert it right after the binary_name line. Empty kubelet_root_dir leaves
+    content untouched (shim falls back to the default /var/lib/kubelet).
+    """
+    if not kubelet_root_dir:
+        return content
+    out = []
+    for line in content.split("\n"):
+        out.append(line)
+        if line.startswith("binary_name"):
+            out.append('kubelet_root_dir = "%s"' % kubelet_root_dir)
+    return "\n".join(out)
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--containerd-config', type=str, help="config path, default: " + CONTAINERD_CONFIG, nargs = '?', default = CONTAINERD_CONFIG)
+    parser.add_argument('--kubelet-root-dir', type=str, default="/data/var/lib/kubelet",
+                        help="kubelet --root-dir; defaults to /data/var/lib/kubelet for production.")
     args = parser.parse_args()
-    
+
     sandbox_changed = False
     for cfg_path, cfg_content in runsc_runtime_configs.items():
-        success, changed = create_sandbox_runtime_toml(cfg_path, cfg_content)
+        rendered = render_runtime_config(cfg_content, args.kubelet_root_dir)
+        success, changed = create_sandbox_runtime_toml(cfg_path, rendered)
         if not success:
             print("Failed to create sandbox runtime toml: %s" % cfg_path)
             sys.exit(1)
