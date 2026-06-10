@@ -839,7 +839,7 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 		return nil, fmt.Errorf("read oci spec: %w", err)
 	}
 
-	updated, err := utils.UpdateVolumeAnnotations(spec)
+	updated, err := utils.UpdateVolumeAnnotations(spec, options.KubeletRootDir)
 	if err != nil {
 		return nil, fmt.Errorf("update volume annotations: %w", err)
 	}

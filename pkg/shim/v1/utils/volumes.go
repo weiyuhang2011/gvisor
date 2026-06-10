@@ -65,7 +65,30 @@ const (
 // The directory structure for volumes is as follows:
 // /var/lib/kubelet/pods/{uid}/volumes/{type} where `uid` is the pod UID and
 // `type` is the volume type.
-var kubeletPodsDir = "/var/lib/kubelet/pods"
+const defaultKubeletPodsDir = "/var/lib/kubelet/pods"
+
+// kubeletPodsDir is the default pods directory. Overridable in tests; in
+// production a custom kubelet root dir is passed explicitly to
+// UpdateVolumeAnnotations and resolved via resolveKubeletPodsDir.
+var kubeletPodsDir = defaultKubeletPodsDir
+
+// resolveKubeletPodsDir returns the kubelet pods directory to search. An empty
+// kubeletRootDir falls back to the default. A non-empty value must point to an
+// existing directory, otherwise an error is returned so container creation
+// fails fast instead of silently mis-locating volumes.
+func resolveKubeletPodsDir(kubeletRootDir string) (string, error) {
+	if kubeletRootDir == "" {
+		return kubeletPodsDir, nil
+	}
+	fi, err := os.Stat(kubeletRootDir)
+	if err != nil {
+		return "", fmt.Errorf("configured kubelet_root_dir %q does not exist: %w", kubeletRootDir, err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("configured kubelet_root_dir %q is not a directory", kubeletRootDir)
+	}
+	return filepath.Join(kubeletRootDir, "pods"), nil
+}
 
 // statfs is unix.Statfs. It is a variable so tests can override it.
 var statfs = unix.Statfs
@@ -136,9 +159,9 @@ func volumeOptionsKey(volume string) string {
 }
 
 // volumePath searches the volume path in the kubelet pod directory.
-func volumePath(volume, uid string) (string, error) {
+func volumePath(volume, uid, podsDir string) (string, error) {
 	// TODO: Support subpath when gvisor supports pod volume bind mount.
-	volumeSearchPath := fmt.Sprintf("%s/%s/volumes/*/%s", kubeletPodsDir, uid, volume)
+	volumeSearchPath := fmt.Sprintf("%s/%s/volumes/*/%s", podsDir, uid, volume)
 	dirs, err := filepath.Glob(volumeSearchPath)
 	if err != nil {
 		return "", err
@@ -150,9 +173,9 @@ func volumePath(volume, uid string) (string, error) {
 }
 
 // isVolumePath checks whether a string is the volume path.
-func isVolumePath(volume, path string) (bool, error) {
+func isVolumePath(volume, path, podsDir string) (bool, error) {
 	// TODO: Support subpath when gvisor supports pod volume bind mount.
-	volumeSearchPath := fmt.Sprintf("%s/*/volumes/*/%s", kubeletPodsDir, volume)
+	volumeSearchPath := fmt.Sprintf("%s/*/volumes/*/%s", podsDir, volume)
 	return filepath.Match(volumeSearchPath, path)
 }
 
@@ -188,7 +211,11 @@ func isVolumePath(volume, path string) (bool, error) {
 // communicate with the Pod over a UDS. While not foolproof, we detect such
 // EmptyDirs by checking if the host directory is not empty and turn off the
 // EmptyDir optimization for them by configuring them as normal bind mounts.
-func UpdateVolumeAnnotations(s *specs.Spec) (bool, error) {
+func UpdateVolumeAnnotations(s *specs.Spec, kubeletRootDir string) (bool, error) {
+	podsDir, err := resolveKubeletPodsDir(kubeletRootDir)
+	if err != nil {
+		return false, err
+	}
 	updated := false
 	for k, v := range s.Annotations {
 		if !isVolumeKey(k) {
@@ -210,7 +237,7 @@ func UpdateVolumeAnnotations(s *specs.Spec) (bool, error) {
 				// for containerd 1.1.
 				return false, nil
 			}
-			path, err := volumePath(volume, uid)
+			path, err := volumePath(volume, uid, podsDir)
 			if err != nil {
 				return false, fmt.Errorf("get volume path for %q: %w", volume, err)
 			}
@@ -254,7 +281,7 @@ func UpdateVolumeAnnotations(s *specs.Spec) (bool, error) {
 				//
 				// TODO: Pass podUID down to shim for containers to do more accurate
 				// matching.
-				if yes, _ := isVolumePath(volume, s.Mounts[i].Source); yes {
+				if yes, _ := isVolumePath(volume, s.Mounts[i].Source, podsDir); yes {
 					if strings.Contains(s.Mounts[i].Source, emptyDirVolumesDir) {
 						forceShared := emptyDirForceShared(s.Annotations, volume)
 						empty := isEmptyDirEmpty(s.Mounts[i].Source)

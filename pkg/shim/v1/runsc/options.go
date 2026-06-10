@@ -70,6 +70,13 @@ type Options struct {
 	// Root is the runsc root directory.
 	Root string `toml:"root" json:"root"`
 
+	// KubeletRootDir overrides the kubelet root directory used to locate pod
+	// volume paths (e.g. /var/lib/kubelet/pods/{uid}/volumes/...). When empty,
+	// the default /var/lib/kubelet is used. If set, the path must exist,
+	// otherwise container creation fails fast. Configure this when the node's
+	// kubelet runs with a non-default --root-dir.
+	KubeletRootDir string `toml:"kubelet_root_dir" json:"kubeletRootDir"`
+
 	// LogLevel sets the logging level. Some of the possible values are: debug,
 	// info, warning.
 	//

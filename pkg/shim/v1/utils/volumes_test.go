@@ -778,7 +778,7 @@ func TestUpdateVolumeAnnotations(t *testing.T) {
 			if test.expected == nil && !test.expectErr {
 				test.expected = deepcopy.Copy(test.spec).(*specs.Spec)
 			}
-			updated, err := UpdateVolumeAnnotations(test.spec)
+			updated, err := UpdateVolumeAnnotations(test.spec, "")
 			if test.expectErr {
 				if err == nil {
 					t.Fatal("UpdateVolumeAnnotations(spec): nil, want: error")
