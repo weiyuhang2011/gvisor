@@ -390,9 +390,9 @@ func (t *Task) PIDFDSendSignal(vfsfd *vfs.FileDescription, sig linux.Signal, inf
 
 	switch effectiveFlags {
 	case linux.PIDFD_SIGNAL_THREAD:
-		return target.SendSignalFrom(t, info)
+		return target.SendSiginfoFrom(t, info, false /* group */)
 	case linux.PIDFD_SIGNAL_THREAD_GROUP:
-		return target.SendGroupSignalFrom(t, info)
+		return target.SendSiginfoFrom(t, info, true /* group */)
 	case linux.PIDFD_SIGNAL_PROCESS_GROUP:
 		tg := target.ThreadGroup()
 		if tg.ProcessGroup().Originator() != tg {

@@ -387,7 +387,7 @@ func RtSigqueueinfo(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 			return 0, nil, linuxerr.EPERM
 		}
 
-		if err := target.SendGroupSignalFrom(t, &info); !linuxerr.Equals(linuxerr.ESRCH, err) {
+		if err := target.SendSiginfoFrom(t, &info, true /* group */); !linuxerr.Equals(linuxerr.ESRCH, err) {
 			return 0, nil, err
 		}
 	}
@@ -429,7 +429,7 @@ func RtTgsigqueueinfo(t *kernel.Task, sysno uintptr, args arch.SyscallArguments)
 	if !t.MayKill(target, sig) {
 		return 0, nil, linuxerr.EPERM
 	}
-	return 0, nil, target.SendSignalFrom(t, &info)
+	return 0, nil, target.SendSiginfoFrom(t, &info, false /* group */)
 }
 
 // RtSigsuspend implements linux syscall rt_sigsuspend(2).

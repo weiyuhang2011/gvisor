@@ -132,6 +132,36 @@ TEST(Processes, SetPGIDOfZombie) {
   EXPECT_EQ(status, 0);
 }
 
+int testPidNsInitDiesOnOwnKernelSignal(void* arg) {
+  TEST_PCHECK(getpid() == 1);
+  siginfo_t si = {};
+  si.si_signo = SIGKILL;
+  si.si_code = SI_KERNEL;
+  si.si_pid = 1;
+  si.si_uid = getuid();
+  TEST_PCHECK(syscall(SYS_rt_sigqueueinfo, 1, SIGKILL, &si) == 0);
+  _exit(0);
+}
+
+// An SI_KERNEL signal is forced even on init, and only init itself can queue
+// one to init.
+TEST(Processes, PidNamespaceInitDiesOnOwnKernelSignal) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  static struct {
+    char stack[64 * 1024] __attribute__((aligned(16)));
+    char stack_ptr[0];
+  } ca;
+  pid_t pid;
+  ASSERT_THAT(pid = clone(testPidNsInitDiesOnOwnKernelSignal, ca.stack_ptr,
+                          CLONE_NEWPID | SIGCHLD, nullptr),
+              SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+      << "status = " << status;
+}
+
 // Sibling thread group C for SetsidOrphansSharedSignalHandlers below: it shares
 // its creator's signal handlers and idles in the process group until killed.
 int idleUntilKilled(void* arg) {

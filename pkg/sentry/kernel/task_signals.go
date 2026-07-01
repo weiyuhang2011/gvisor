@@ -473,6 +473,14 @@ func (t *Task) SendGroupSignalFrom(sender *Task, info *linux.SignalInfo) error {
 	return t.sendSignal(info, true /* group */, t.tg.signalForcedFrom(sender))
 }
 
+// SendSiginfoFrom sends info, a siginfo supplied by sender's userspace, to t or
+// to t's thread group. Callers only accept kernel si_codes when sender signals
+// itself, so an SI_KERNEL signal is forced as in Linux's
+// kernel/signal.c:send_signal_locked().
+func (t *Task) SendSiginfoFrom(sender *Task, info *linux.SignalInfo, group bool) error {
+	return t.sendSignal(info, group, info.Code == linux.SI_KERNEL || t.tg.signalForcedFrom(sender))
+}
+
 func (t *Task) sendSignal(info *linux.SignalInfo, group, forced bool) error {
 	sh := t.tg.signalLock()
 	defer sh.mu.Unlock()
