@@ -12,7 +12,7 @@ for arg in "$@"; do
   esac
 done
 
-VERSION=$(git describe --dirty --always --tags | sed 's/-/./g')
+VERSION=$(git describe --dirty --always --tags --abbrev=12 | sed 's/-/./g')
 BASEDIR=$(dirname "$0")
 BUILDPATH=${BASEDIR}/build
 INSTALLER_IMAGE="mirrors.tencent.com/gvisor/gvisor-installer:${VERSION}"

@@ -72,6 +72,7 @@ import (
 	"gvisor.dev/gvisor/runsc/profile"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/runsc/starttime"
+	"gvisor.dev/gvisor/runsc/version"
 )
 
 const (
@@ -321,6 +322,10 @@ type Sandbox struct {
 	//
 	// +checklocks:savingsMu
 	WallTimeSaved time.Duration `json:"wallTimeSaved"`
+
+	// RunscVersion is the version of runsc that created this sandbox,
+	// immune to any later runsc upgrade on the node.
+	RunscVersion string `json:"runscVersion,omitempty"`
 }
 
 // Getpid returns the process ID of the sandbox process.
@@ -437,6 +442,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		NoRootContainer:     args.NoRootContainer,
 		Creating:            args.NoRootContainer && args.CPULimits != nil,
 		attached:            args.Attached,
+		RunscVersion:        version.Version(),
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
