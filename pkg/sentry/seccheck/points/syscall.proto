@@ -206,6 +206,10 @@ message Connect {
   int64 fd = 4;
   string fd_path = 5;
   bytes address = 6;
+  // downstream: sandbox observability, keep high field number.
+  bytes local_address = 50;
+  // downstream: sandbox observability, keep high field number.
+  optional int32 socket_type = 51;
 }
 
 message Execve {

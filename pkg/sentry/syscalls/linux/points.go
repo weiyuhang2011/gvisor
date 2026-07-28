@@ -405,17 +405,41 @@ func PointConnect(t *kernel.Task, fields seccheck.FieldSet, cxtData *pb.ContextD
 		Fd:          int64(info.Args[0].Int()),
 	}
 
-	addr := info.Args[1].Pointer()
-	addrlen := info.Args[2].Uint()
-	p.Address, _ = CaptureAddress(t, addr, addrlen)
+	if !info.Exit {
+		addr := info.Args[1].Pointer()
+		addrlen := info.Args[2].Uint()
+		p.Address, _ = CaptureAddress(t, addr, addrlen)
+	}
 
 	if fields.Local.Contains(seccheck.FieldSyscallPath) {
 		p.FdPath = getFilePath(t, int32(p.Fd))
+	}
+	if info.Exit {
+		if file := t.GetFile(int32(p.Fd)); file != nil {
+			defer file.DecRef(t)
+			if s, ok := file.Impl().(socket.Socket); ok {
+				_, skType, _ := s.Type()
+				socketType := int32(skType & linux.SOCK_TYPE_MASK)
+				p.SocketType = &socketType
+				if addr, _, err := s.GetSockName(t); err == nil {
+					p.LocalAddress = marshalSockAddr(addr)
+				}
+			}
+		}
 	}
 
 	p.Exit = newExitMaybe(info)
 
 	return p, pb.MessageType_MESSAGE_SYSCALL_CONNECT
+}
+
+func marshalSockAddr(addr linux.SockAddr) []byte {
+	if addr == nil {
+		return nil
+	}
+	buf := make([]byte, addr.SizeBytes())
+	addr.MarshalBytes(buf)
+	return buf
 }
 
 // PointExecve converts execve(2) syscall to proto.
