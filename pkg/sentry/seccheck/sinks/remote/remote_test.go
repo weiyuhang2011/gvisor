@@ -29,6 +29,7 @@ import (
 
 	"github.com/cenkalti/backoff"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/anypb"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
@@ -117,7 +118,7 @@ func TestBasic(t *testing.T) {
 	}
 	defer server.Close()
 
-	endpoint, err := setup(server.Endpoint)
+	endpoint, err := setup(server.Endpoint, handshakeIdentity{})
 	if err != nil {
 		t.Fatalf("setup(): %v", err)
 	}
@@ -156,6 +157,78 @@ func TestBasic(t *testing.T) {
 	}
 }
 
+func TestHandshakeSandboxIdentity(t *testing.T) {
+	for name, number := range map[protoreflect.Name]protoreflect.FieldNumber{
+		"sandbox_id":    50,
+		"pod_namespace": 51,
+		"pod_name":      52,
+	} {
+		field := (&pb.Handshake{}).ProtoReflect().Descriptor().Fields().ByName(name)
+		if field == nil {
+			t.Fatalf("Handshake.%s field is missing", name)
+		}
+		if got := field.Number(); got != number {
+			t.Fatalf("Handshake.%s field number, want: %d, got: %d", name, number, got)
+		}
+	}
+
+	server, err := test.NewServer()
+	if err != nil {
+		t.Fatalf("newServer(): %v", err)
+	}
+	defer server.Close()
+
+	sandboxID := "runtime-sandbox"
+	podNamespace := "sandbox-default"
+	podName := "workload"
+	endpoint, err := setup(server.Endpoint, handshakeIdentity{
+		sandboxID:    &sandboxID,
+		podNamespace: &podNamespace,
+		podName:      &podName,
+	})
+	if err != nil {
+		t.Fatalf("setup(): %v", err)
+	}
+	defer endpoint.Close()
+
+	got := server.GetSandboxIDs()
+	if len(got) != 1 || got[0] != sandboxID {
+		t.Fatalf("handshake sandbox IDs, want: [%q], got: %q", sandboxID, got)
+	}
+}
+
+func TestSetupSinkIdentityParsing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+	}{
+		{name: "sandbox ID", field: "sandbox_id"},
+		{name: "Pod namespace", field: "pod_namespace"},
+		{name: "Pod name", field: "pod_name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := setupSink(map[string]any{"endpoint": "/unused", tc.field: 1})
+			if err == nil || !strings.Contains(err.Error(), tc.field+" 1 is not a string") {
+				t.Fatalf("setupSink() error for %s, got: %v", tc.field, err)
+			}
+		})
+	}
+
+	server, err := test.NewServer()
+	if err != nil {
+		t.Fatalf("newServer(): %v", err)
+	}
+	defer server.Close()
+	endpoint, err := setupSink(map[string]any{"endpoint": server.Endpoint, "sandbox_id": ""})
+	if err != nil {
+		t.Fatalf("setupSink(): %v", err)
+	}
+	defer endpoint.Close()
+	if got := server.GetSandboxIDs(); len(got) != 1 || got[0] != "" {
+		t.Fatalf("empty sandbox ID wire behavior changed, got: %q", got)
+	}
+}
+
 func TestVersionUnsupported(t *testing.T) {
 	server, err := test.NewServer()
 	if err != nil {
@@ -165,7 +238,7 @@ func TestVersionUnsupported(t *testing.T) {
 
 	server.SetVersion(0)
 
-	_, err = setup(server.Endpoint)
+	_, err = setup(server.Endpoint, handshakeIdentity{})
 	if err == nil || !strings.Contains(err.Error(), "remote version") {
 		t.Fatalf("Wrong error: %v", err)
 	}
@@ -180,7 +253,7 @@ func TestVersionNewer(t *testing.T) {
 
 	server.SetVersion(wire.CurrentVersion + 10)
 
-	endpoint, err := setup(server.Endpoint)
+	endpoint, err := setup(server.Endpoint, handshakeIdentity{})
 	if err != nil {
 		t.Fatalf("setup(): %v", err)
 	}
@@ -245,7 +318,7 @@ func TestExampleStalledClient(t *testing.T) {
 // checkExample connects to the example server, sends a point to it, and checks
 // that the server prints the point.
 func checkExample(server *exampleServer) error {
-	endpoint, err := setup(server.path)
+	endpoint, err := setup(server.path, handshakeIdentity{})
 	if err != nil {
 		return fmt.Errorf("setup(): %w", err)
 	}
@@ -364,7 +437,7 @@ func BenchmarkSmall(t *testing.B) {
 	}
 	defer server.stop()
 
-	endpoint, err := setup(server.path)
+	endpoint, err := setup(server.path, handshakeIdentity{})
 	if err != nil {
 		t.Fatalf("setup(): %v", err)
 	}

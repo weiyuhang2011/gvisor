@@ -49,10 +49,14 @@ go_library(
 go_test(
     name = "sentryapi_test",
     size = "small",
-    srcs = ["mount_hints_test.go"],
+    srcs = [
+        "mount_hints_test.go",
+        "seccheck_test.go",
+    ],
     embed = [":sentryapi"],
     deps = [
         "//pkg/sentry/fsimpl/erofs",
+        "//pkg/sentry/seccheck",
         "//runsc/config",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
     ],

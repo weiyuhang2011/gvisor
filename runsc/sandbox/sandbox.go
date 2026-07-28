@@ -463,6 +463,11 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		if err != nil {
 			return nil, fmt.Errorf("loading init config file: %w", err)
 		}
+		// Remote sinks establish their connection and send their handshake in
+		// Setup, before the connected file is donated to the sandbox process.
+		// Always replace any caller-provided sandbox ID with the runtime-owned ID.
+		// Kubernetes metadata is forwarded from the caller-provided OCI annotations.
+		sentryapi.SetSandboxIdentity(&initConf.TraceSession, s.ID, s.Namespace, s.PodName)
 		args.SinkFiles, err = initConf.Setup()
 		if err != nil {
 			return nil, fmt.Errorf("cannot init config: %w", err)
@@ -932,6 +937,10 @@ func (s *Sandbox) Processes(cid string) ([]*controlapi.Process, error) {
 func (s *Sandbox) CreateTraceSession(config *seccheck.SessionConfig, force bool) error {
 	log.Debugf("Creating trace session in sandbox %q", s.ID)
 
+	// Dynamic sessions establish new remote sink connections here, so inject the
+	// runtime-owned sandbox ID and forwarded Kubernetes metadata before SetupSinks
+	// performs the handshake.
+	sentryapi.SetSandboxIdentity(config, s.ID, s.Namespace, s.PodName)
 	sinkFiles, err := seccheck.SetupSinks(config.Sinks)
 	if err != nil {
 		return err

@@ -74,10 +74,44 @@ func setupSink(config map[string]any) (*os.File, error) {
 	if !ok {
 		return nil, fmt.Errorf("endpoint %q is not a string", addrOpaque)
 	}
-	return setup(addr)
+	sandboxID, err := optionalString(config, "sandbox_id")
+	if err != nil {
+		return nil, err
+	}
+	podNamespace, err := optionalString(config, "pod_namespace")
+	if err != nil {
+		return nil, err
+	}
+	podName, err := optionalString(config, "pod_name")
+	if err != nil {
+		return nil, err
+	}
+	return setup(addr, handshakeIdentity{
+		sandboxID:    sandboxID,
+		podNamespace: podNamespace,
+		podName:      podName,
+	})
 }
 
-func setup(path string) (*os.File, error) {
+func optionalString(config map[string]any, name string) (*string, error) {
+	value, ok := config[name]
+	if !ok {
+		return nil, nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return nil, fmt.Errorf("%s %v is not a string", name, value)
+	}
+	return &text, nil
+}
+
+type handshakeIdentity struct {
+	sandboxID    *string
+	podNamespace *string
+	podName      *string
+}
+
+func setup(path string, identity handshakeIdentity) (*os.File, error) {
 	log.Debugf("Remote sink connecting to %q", path)
 	socket, err := unix.Socket(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
 	if err != nil {
@@ -95,7 +129,12 @@ func setup(path string) (*os.File, error) {
 	}
 
 	// Perform handshake. See common.proto for details about the protocol.
-	hsOut := pb.Handshake{Version: wire.CurrentVersion}
+	hsOut := pb.Handshake{
+		Version:      wire.CurrentVersion,
+		SandboxId:    identity.sandboxID,
+		PodNamespace: identity.podNamespace,
+		PodName:      identity.podName,
+	}
 	out, err := proto.Marshal(&hsOut)
 	if err != nil {
 		return nil, fmt.Errorf("marshalling handshake message: %w", err)

@@ -62,6 +62,8 @@ func TestTraceStartup(t *testing.T) {
 			}
 			defer podInitConfig.Close()
 
+			sink := remoteSinkConfig(server.Endpoint)
+			sink.Config["sandbox_id"] = "forged"
 			initConfig := sentryapi.InitConfig{
 				TraceSession: seccheck.SessionConfig{
 					Name: seccheck.DefaultSessionName,
@@ -71,7 +73,7 @@ func TestTraceStartup(t *testing.T) {
 							ContextFields: []string{"container_id"},
 						},
 					},
-					Sinks: []seccheck.SinkConfig{remoteSinkConfig(server.Endpoint)},
+					Sinks: []seccheck.SinkConfig{sink},
 				},
 			}
 			encoder := json.NewEncoder(podInitConfig)
@@ -100,6 +102,9 @@ func TestTraceStartup(t *testing.T) {
 			}
 			if want, got := got.Id, got.ContextData.ContainerId; want != got {
 				t.Errorf("Mismatched container ID, want: %v, got: %v", want, got)
+			}
+			if ids := server.GetSandboxIDs(); len(ids) != 1 || ids[0] != got.Id {
+				t.Errorf("handshake sandbox IDs, want: [%q], got: %q", got.Id, ids)
 			}
 		})
 	}
@@ -154,6 +159,9 @@ func TestTraceLifecycle(t *testing.T) {
 	}
 	if err := cont.Sandbox.CreateTraceSession(&session, false); err != nil {
 		t.Fatalf("CreateTraceSession(): %v", err)
+	}
+	if ids := server.GetSandboxIDs(); len(ids) != 1 || ids[0] != cont.Sandbox.ID {
+		t.Fatalf("handshake sandbox IDs, want: [%q], got: %q", cont.Sandbox.ID, ids)
 	}
 
 	// Trigger the configured point and want to receive it in the server.

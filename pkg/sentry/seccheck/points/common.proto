@@ -62,6 +62,12 @@ package gvisor.common;
 // doesn't require version bump.
 message Handshake {
   uint32 version = 1;
+  // Runtime-owned sandbox identity. Keep downstream fields at high numbers.
+  optional string sandbox_id = 50;
+  // Optional caller-provided Kubernetes Pod metadata forwarded from the OCI spec.
+  // Consumers must not treat these fields as runtime-authenticated identity.
+  optional string pod_namespace = 51;
+  optional string pod_name = 52;
 }
 
 message Timespec {

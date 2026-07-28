@@ -53,6 +53,12 @@ type MessageHandler interface {
 	Close()
 }
 
+// HandshakeHandler is optionally implemented by MessageHandler to process the
+// client's handshake.
+type HandshakeHandler interface {
+	Handshake(*pb.Handshake)
+}
+
 type client struct {
 	socket  *unet.Socket
 	handler MessageHandler
@@ -165,6 +171,9 @@ func (s *CommonServer) handshake(client client) error {
 	}
 	if hsIn.Version != wire.CurrentVersion {
 		return fmt.Errorf("wrong version number, want: %d, got, %d", wire.CurrentVersion, hsIn.Version)
+	}
+	if handler, ok := client.handler.(HandshakeHandler); ok {
+		handler.Handshake(&hsIn)
 	}
 
 	hsOut := pb.Handshake{Version: client.handler.Version()}

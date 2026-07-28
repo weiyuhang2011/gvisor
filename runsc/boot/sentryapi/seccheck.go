@@ -30,6 +30,31 @@ type InitConfig struct {
 	TraceSession seccheck.SessionConfig `json:"trace_session"`
 }
 
+// SetSandboxIdentity sets the runtime-owned sandbox ID and forwards caller-provided
+// Kubernetes metadata on every remote sink.
+func SetSandboxIdentity(config *seccheck.SessionConfig, sandboxID, podNamespace, podName string) {
+	for i := range config.Sinks {
+		sink := &config.Sinks[i]
+		if sink.Name != "remote" {
+			continue
+		}
+		if sink.Config == nil {
+			sink.Config = make(map[string]any)
+		}
+		sink.Config["sandbox_id"] = sandboxID
+		if podNamespace != "" {
+			sink.Config["pod_namespace"] = podNamespace
+		} else {
+			delete(sink.Config, "pod_namespace")
+		}
+		if podName != "" {
+			sink.Config["pod_name"] = podName
+		} else {
+			delete(sink.Config, "pod_name")
+		}
+	}
+}
+
 // LoadInitConfig loads an InitConfig struct from a json formatted file.
 func LoadInitConfig(path string) (*InitConfig, error) {
 	config, err := os.Open(path)

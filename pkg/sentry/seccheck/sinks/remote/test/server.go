@@ -39,6 +39,9 @@ type Server struct {
 
 	// +checklocks:mu
 	version uint32
+
+	// +checklocks:mu
+	sandboxIDs []string
 }
 
 // Message corresponds to a single message sent from sinks.Remote.
@@ -99,6 +102,13 @@ func (s *Server) GetPoints() []Message {
 	return cpy
 }
 
+// GetSandboxIDs returns the sandbox ID from every client handshake.
+func (s *Server) GetSandboxIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.sandboxIDs...)
+}
+
 // WaitForCount waits for the number of points to reach the desired number.
 func (s *Server) WaitForCount(count int) {
 	s.cond.L.Lock()
@@ -117,6 +127,13 @@ func (s *Server) SetVersion(newVersion uint32) {
 
 type msgHandler struct {
 	owner *Server
+}
+
+// Handshake records the client's sandbox ID.
+func (m *msgHandler) Handshake(handshake *pb.Handshake) {
+	m.owner.mu.Lock()
+	defer m.owner.mu.Unlock()
+	m.owner.sandboxIDs = append(m.owner.sandboxIDs, handshake.GetSandboxId())
 }
 
 // Message stores the message type and payload.
