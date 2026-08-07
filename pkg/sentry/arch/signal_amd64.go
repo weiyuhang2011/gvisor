@@ -143,12 +143,91 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		uc.Flags |= _UC_FP_XSTATE
 	}
 
-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
-	// based on the fault that caused the signal. For now, leave Err and
-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
-	// SIGBUSes.
-	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
-		uc.MContext.Cr2 = info.Addr()
+	// Set sigcontext.Trapno, Err, and Cr2 based on the fault that caused the
+	// signal. Linux's trap handlers record these in thread.trap_nr /
+	// error_code / cr2 (set_signal_archinfo()) and the signal frame is built
+	// from them; some user handlers branch on sigcontext.trapno, e.g. to
+	// recognize a page fault (X86_TRAP_PF).
+	//
+	// gVisor does not carry the trap number alongside a fault, but si_code
+	// already identifies which CPU exception was raised, so derive it from
+	// that. Signals that did not come from a CPU exception (kill(), tkill(),
+	// timers, ...) leave trapno/err/cr2 zeroed: Linux does not set trap_nr for
+	// those either.
+	switch linux.Signal(info.Signo) {
+	case linux.SIGSEGV:
+		// A page fault. Linux reconstructs the error code from the hardware;
+		// only the present and user bits can be recovered here, since the
+		// read/write/execute distinction is not available at this point.
+		//
+		// SEGV_ACCERR means the PTE was present but the access violated
+		// protection, which is exactly what X86_PF_PROT reports; SEGV_MAPERR
+		// means not present, so the bit stays clear.
+		switch info.Code {
+		case linux.SEGV_MAPERR:
+			uc.MContext.Trapno = linux.X86_TRAP_PF
+			uc.MContext.Err = linux.X86_PF_USER
+			uc.MContext.Cr2 = info.Addr()
+		case linux.SEGV_ACCERR:
+			uc.MContext.Trapno = linux.X86_TRAP_PF
+			uc.MContext.Err = linux.X86_PF_USER | linux.X86_PF_PROT
+			uc.MContext.Cr2 = info.Addr()
+		}
+	case linux.SIGBUS:
+		switch info.Code {
+		case linux.BUS_ADRALN:
+			// An actual #AC.
+			uc.MContext.Trapno = linux.X86_TRAP_AC
+		case linux.BUS_ADRERR, linux.BUS_OBJERR:
+			// A memmap.BusError promoted out of a page fault (see
+			// kernel.runApp.execute): the mapping exists but its backing page
+			// cannot be loaded, e.g. the file was truncated. Linux delivers
+			// this from the page-fault path -- do_sigbus() is reached from
+			// do_user_addr_fault() and set_signal_archinfo() records
+			// trap_nr = X86_TRAP_PF.
+			//
+			// X86_PF_PROT is deliberately not set: it means "the page was
+			// present but the access violated protection rules", whereas this
+			// is an I/O failure. do_sigbus() passes the hardware error code
+			// through unchanged apart from sanitize_error_code(), which only
+			// forces X86_PF_PROT for kernel addresses.
+			uc.MContext.Trapno = linux.X86_TRAP_PF
+			uc.MContext.Err = linux.X86_PF_USER
+			uc.MContext.Cr2 = info.Addr()
+		}
+	case linux.SIGILL:
+		// #UD. Linux's do_error_trap() reports ILL_ILLOPN for an invalid opcode
+		// on x86 (verified against a stock kernel); gVisor's kvm platform uses
+		// ILL_ILLOPC. Accept both.
+		switch info.Code {
+		case linux.ILL_ILLOPC, linux.ILL_ILLOPN:
+			uc.MContext.Trapno = linux.X86_TRAP_UD
+		}
+	case linux.SIGFPE:
+		switch info.Code {
+		case linux.FPE_INTDIV:
+			uc.MContext.Trapno = linux.X86_TRAP_DE
+		case linux.FPE_INTOVF:
+			uc.MContext.Trapno = linux.X86_TRAP_OF
+		case linux.FPE_FLTDIV, linux.FPE_FLTOVF, linux.FPE_FLTUND,
+			linux.FPE_FLTRES, linux.FPE_FLTINV:
+			// These can come from either #MF (x87) or #XF (SSE); gVisor maps
+			// both onto FPE_FLTINV, so the two cannot be told apart here. Report
+			// #XF, since SSE is what compilers target on amd64.
+			uc.MContext.Trapno = linux.X86_TRAP_XF
+		case linux.FPE_FLTSUB:
+			uc.MContext.Trapno = linux.X86_TRAP_BR
+		}
+	case linux.SIGTRAP:
+		// An int3 arrives with si_code == SI_KERNEL on x86 (Linux passes 0 to
+		// do_trap() for #BP, which send_sig_fault() turns into SI_KERNEL), while
+		// single-stepping reports TRAP_TRACE.
+		switch info.Code {
+		case linux.TRAP_BRKPT, linux.SI_KERNEL:
+			uc.MContext.Trapno = linux.X86_TRAP_BP
+		case linux.TRAP_TRACE:
+			uc.MContext.Trapno = linux.X86_TRAP_DB
+		}
 	}
 
 	// "... the value (%rsp+8) is always a multiple of 16 (...) when

@@ -298,6 +298,37 @@ const (
 	TRAP_HWBKPT = 4
 )
 
+// SIGBUS si_codes
+const (
+	BUS_ADRALN = 1 // BUS_ADRALN: invalid address alignment.
+	BUS_ADRERR = 2 // BUS_ADRERR: non-existent physical address.
+	BUS_OBJERR = 3 // BUS_OBJERR: object-specific hardware error.
+)
+
+// SIGFPE si_codes
+const (
+	FPE_INTDIV = 1 // FPE_INTDIV: integer divide by zero.
+	FPE_INTOVF = 2 // FPE_INTOVF: integer overflow.
+	FPE_FLTDIV = 3 // FPE_FLTDIV: floating point divide by zero.
+	FPE_FLTOVF = 4 // FPE_FLTOVF: floating point overflow.
+	FPE_FLTUND = 5 // FPE_FLTUND: floating point underflow.
+	FPE_FLTRES = 6 // FPE_FLTRES: floating point inexact result.
+	FPE_FLTINV = 7 // FPE_FLTINV: floating point invalid operation.
+	FPE_FLTSUB = 8 // FPE_FLTSUB: subscript out of range.
+)
+
+// SIGILL si_codes
+const (
+	ILL_ILLOPC = 1 // ILL_ILLOPC: illegal opcode.
+	ILL_ILLOPN = 2 // ILL_ILLOPN: illegal operand.
+	ILL_ILLADR = 3 // ILL_ILLADR: illegal addressing mode.
+	ILL_ILLTRP = 4 // ILL_ILLTRP: illegal trap.
+	ILL_PRVOPC = 5 // ILL_PRVOPC: privileged opcode.
+	ILL_PRVREG = 6 // ILL_PRVREG: privileged register.
+	ILL_COPROC = 7 // ILL_COPROC: coprocessor error.
+	ILL_BADSTK = 8 // ILL_BADSTK: internal stack error.
+)
+
 // Sigevent represents struct sigevent.
 //
 // +marshal
