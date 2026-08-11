@@ -257,6 +257,18 @@ func hasPodCgroupParent(bundle, cgPath string) bool {
 //
 // +checklocksexclude:s.mu
 func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.CreateWithFSRestoreRequest) (*task.CreateTaskResponse, error) {
+	// Detect the snapshot restore contract before creating the Sentry.
+	// CreateWithFSRestore uses fine-grained locking (only around the
+	// containers map below), so this read must not hold s.mu.
+	spec, err := utils.ReadSpec(rfs.Create.Bundle)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(fmt.Errorf("reading spec for restore detection: %w", err))
+	}
+	restoreConfig, err := getRestoreConfigFromAnnotation(spec.Annotations)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+
 	c, err := NewContainer(ctx, s.platform, &ContainerConfig{
 		ID:                 rfs.Create.ID,
 		Bundle:             rfs.Create.Bundle,
@@ -268,6 +280,7 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
 		Stderr:             rfs.Create.Stderr,
 		FSRestoreImagePath: rfs.Conf.ImagePath,
 		FSRestoreDirect:    rfs.Conf.Direct,
+		RestoreConfig:      restoreConfig,
 	})
 	if err != nil {
 		return nil, err
@@ -329,6 +342,21 @@ func (s *runscService) Start(ctx context.Context, r *task.StartRequest) (*task.S
 	if err != nil {
 		return nil, err
 	}
+
+	// Create already validated and froze the restore contract before starting
+	// the Sentry. Reuse it here so Start cannot observe a different contract.
+	if r.ExecID == "" && c.restoreConfig != nil {
+		log.L.Infof("restore config detected, converting start to restore with image path: %s", c.restoreConfig.ImagePath)
+		p, err := c.Restore(ctx, &extension.RestoreRequest{
+			Start: r,
+			Conf:  *c.restoreConfig,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &task.StartResponse{Pid: uint32(p.Pid())}, nil
+	}
+
 	p, err := c.Start(ctx, r)
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)

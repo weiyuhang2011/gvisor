@@ -45,6 +45,16 @@ type RestoreConfig struct {
 	ImagePath  string
 	Direct     bool
 	Background bool
+
+	// RunscBinPath is the versioned runsc binary that matches the checkpoint.
+	// It is carried through to the runtime so restore runs against the exact
+	// runsc version used at checkpoint time. Empty means use the default runsc.
+	RunscBinPath string
+
+	// Flags are the frozen global runsc flags captured at checkpoint time
+	// (e.g. platform, file-access) that must be replayed on restore. They do
+	// not include checkpoint-only flags, which runsc restore rejects.
+	Flags map[string]string
 }
 
 // Process is the interface representing a process inside the container.

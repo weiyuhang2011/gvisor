@@ -431,6 +431,11 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 			return p.runtimeError(err, "OCI runtime start failed")
 		}
 	} else {
+		// Create applies these flags before starting the Sentry. Assign them again
+		// so the restore command and direct Restore callers use the same config.
+		if restoreConf.Flags != nil {
+			p.runtime.Config = restoreConf.Flags
+		}
 		if err := p.runtime.Restore(ctx, p.id, cio, &runsccmd.RestoreOpts{
 			ImagePath:  restoreConf.ImagePath,
 			Detach:     true,

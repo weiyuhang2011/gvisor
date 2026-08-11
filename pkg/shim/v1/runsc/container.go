@@ -71,6 +71,10 @@ type Container struct {
 
 	// cgroup is the cgroups mode that is being used by the container.
 	cgroup CgroupMode
+
+	// restoreConfig is frozen when Create validates the snapshot contract and
+	// reused by Start so create and restore observe the same runtime settings.
+	restoreConfig *extension.RestoreConfig
 }
 
 // ContainerConfig contains configuration for creating a container.
@@ -85,6 +89,7 @@ type ContainerConfig struct {
 	Stderr             string
 	FSRestoreImagePath string
 	FSRestoreDirect    bool
+	RestoreConfig      *extension.RestoreConfig
 }
 
 // NewContainer returns a new runsc container
@@ -108,6 +113,7 @@ func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerC
 			}
 		}
 	}
+	applyRestoreConfigToCreateOptions(&opts, conf.RestoreConfig)
 
 	if len(opts.LogLevel) != 0 {
 		lvl, err := logrus.ParseLevel(opts.LogLevel)
@@ -218,11 +224,12 @@ func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerC
 	// Success
 	cu.Release()
 	c := Container{
-		ID:        conf.ID,
-		Bundle:    conf.Bundle,
-		task:      process,
-		cgroup:    cgroupMode,
-		processes: make(map[string]extension.Process),
+		ID:            conf.ID,
+		Bundle:        conf.Bundle,
+		task:          process,
+		cgroup:        cgroupMode,
+		restoreConfig: conf.RestoreConfig,
+		processes:     make(map[string]extension.Process),
 	}
 	return &c, nil
 }
