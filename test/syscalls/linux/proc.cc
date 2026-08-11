@@ -4699,6 +4699,7 @@ TEST(ProcFilesystems, OverflowID) {
   EXPECT_EQ(overflowUid, defaultOverflowID);
 }
 
+// The ASLR policy is readable and immutable in a gVisor sandbox.
 TEST(ProcSysKernel, RandomizeVaSpace) {
   std::string val = ASSERT_NO_ERRNO_AND_VALUE(
       GetContents("/proc/sys/kernel/randomize_va_space"));
@@ -4708,8 +4709,15 @@ TEST(ProcSysKernel, RandomizeVaSpace) {
   EXPECT_GE(randomize_va, 0);
   EXPECT_LE(randomize_va, 2);
   if (IsRunningOnGvisor()) {
-    // gVisor always uses full ASLR, so expect 2.
+    // The default runsc configuration uses full ASLR.
     EXPECT_EQ(randomize_va, 2);
+
+    struct stat st = {};
+    ASSERT_THAT(stat("/proc/sys/kernel/randomize_va_space", &st),
+                SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & 0222, 0);
+    EXPECT_THAT(SetContents("/proc/sys/kernel/randomize_va_space", "0"),
+                PosixErrorIs(EIO));
   }
 }
 

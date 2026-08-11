@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/unimpl"
@@ -142,6 +143,8 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		return t.k
 	case cpuid.CtxFeatureSet:
 		return t.k.featureSet
+	case mm.CtxAddressSpaceRandomizationDisabled:
+		return !t.k.AddressSpaceRandomizationEnabled()
 	default:
 		return nil
 	}

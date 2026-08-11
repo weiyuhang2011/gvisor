@@ -401,6 +401,10 @@ type Kernel struct {
 	// YAMAPtraceScope is the current level of YAMA ptrace restrictions.
 	YAMAPtraceScope atomicbitops.Int32
 
+	// addressSpaceRandomizationDisabled is immutable after initialization.
+	// Its zero value preserves the default of enabling ASLR.
+	addressSpaceRandomizationDisabled bool
+
 	// cgroupRegistry contains the set of active cgroup controllers on the
 	// system. It is controller by cgroupfs. Nil if cgroupfs is unavailable on
 	// the system.
@@ -544,6 +548,10 @@ type InitKernelArgs struct {
 	// most significant bit in cpu_possible_mask + 1.
 	ApplicationCores uint
 
+	// DisableAddressSpaceRandomization disables ASLR for all processes in the
+	// sandbox.
+	DisableAddressSpaceRandomization bool
+
 	// If UseHostCores is true, Task.CPU() returns the task goroutine's CPU
 	// instead of a virtualized CPU number, and Task.CopyToCPUMask() is a
 	// no-op. If ApplicationCores is less than hostcpu.MaxPossibleCPU(), it
@@ -657,6 +665,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.netlinkPorts = port.New()
 	k.ptraceExceptions = make(map[*Task]*Task)
 	k.YAMAPtraceScope = atomicbitops.FromInt32(linux.YAMA_SCOPE_DISABLED)
+	k.addressSpaceRandomizationDisabled = args.DisableAddressSpaceRandomization
 	k.userCountersMap = make(map[auth.KUID]*UserCounters)
 	if args.MaxFDLimit == 0 {
 		args.MaxFDLimit = MaxFdLimit
@@ -750,6 +759,12 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 
 	k.MaxKeySetSize = atomicbitops.FromInt32(auth.MaxSetSize)
 	return nil
+}
+
+// AddressSpaceRandomizationEnabled returns whether ASLR is enabled for the
+// sandbox. The value is immutable after Kernel initialization.
+func (k *Kernel) AddressSpaceRandomizationEnabled() bool {
+	return !k.addressSpaceRandomizationDisabled
 }
 
 // quiescePausedAnd runs f with kernel timers and CPU-clock updates paused.
@@ -1453,6 +1468,8 @@ func (ctx *createProcessContext) Value(key any) any {
 		return ctx.getMemoryCgroupID()
 	case pgalloc.CtxMemoryFile:
 		return ctx.kernel.mf
+	case mm.CtxAddressSpaceRandomizationDisabled:
+		return !ctx.kernel.AddressSpaceRandomizationEnabled()
 	case platform.CtxPlatform:
 		return ctx.kernel
 	case uniqueid.CtxGlobalUniqueID:

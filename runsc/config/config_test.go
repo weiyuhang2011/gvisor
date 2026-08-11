@@ -41,6 +41,9 @@ func TestDefault(t *testing.T) {
 	if c.UseNetworkProxy() {
 		t.Errorf("UseNetworkProxy()=true, want false")
 	}
+	if c.RandomizeVASpace != 2 {
+		t.Errorf("RandomizeVASpace=%d, want 2", c.RandomizeVASpace)
+	}
 
 	// All defaults doesn't require setting flags.
 	flags := c.ToFlags()
@@ -70,6 +73,46 @@ func TestRegisterFlagsXDPIsolation(t *testing.T) {
 	}
 	if got := first.Lookup("EXPERIMENTAL-xdp").Value.String(); got != "ns" {
 		t.Errorf("first FlagSet value = %q, want ns", got)
+	}
+}
+
+func TestRandomizeVASpace(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{name: "disabled", value: "0", want: 0},
+		{name: "enabled", value: "2", want: 2},
+		{name: "conservative", value: "1", wantErr: true},
+		{name: "negative", value: "-1", wantErr: true},
+		{name: "too large", value: "3", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flagSet := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+			RegisterFlags(flagSet)
+			if err := flagSet.Parse([]string{"--randomize-va-space=" + tc.value}); err != nil {
+				t.Fatalf("flagSet.Parse: %v", err)
+			}
+			conf, err := NewFromFlags(flagSet)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("NewFromFlags succeeded, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewFromFlags: %v", err)
+			}
+			if conf.RandomizeVASpace != tc.want {
+				t.Errorf("RandomizeVASpace=%d, want %d", conf.RandomizeVASpace, tc.want)
+			}
+			wantFlag := "--randomize-va-space=" + tc.value
+			if flags := conf.ToFlags(); !slices.Contains(flags, wantFlag) {
+				t.Errorf("ToFlags()=%v, want %q", flags, wantFlag)
+			}
+		})
 	}
 }
 

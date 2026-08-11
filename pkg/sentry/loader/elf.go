@@ -595,7 +595,10 @@ func loadInitialELF(ctx context.Context, m *mm.MemoryManager, fs cpuid.FeatureSe
 	// mapping anything.
 	ac := arch.New(info.arch)
 
-	l, err := m.SetMmapLayout(ac, limits.FromContext(ctx))
+	// ASLR is disabled when /proc/sys/kernel/randomize_va_space == 0.
+	randomize := mm.AddressSpaceRandomizationEnabled(ctx)
+
+	l, err := m.SetMmapLayout(ac, limits.FromContext(ctx), randomize)
 	if err != nil {
 		ctx.Warningf("Failed to set mmap layout: %v", err)
 		return loadedELF{}, nil, err
@@ -604,7 +607,7 @@ func loadInitialELF(ctx context.Context, m *mm.MemoryManager, fs cpuid.FeatureSe
 	// PIELoadAddress tries to move the ELF out of the way of the default
 	// mmap base to ensure that the initial brk has sufficient space to
 	// grow.
-	le, err := loadParsedELF(ctx, m, fd, info, ac.PIELoadAddress(l))
+	le, err := loadParsedELF(ctx, m, fd, info, ac.PIELoadAddress(l, randomize))
 	return le, ac, err
 }
 

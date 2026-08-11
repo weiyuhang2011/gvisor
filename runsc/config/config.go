@@ -516,6 +516,10 @@ type Config struct {
 	// with the SUID/SGID bits set.
 	AllowSUID bool `flag:"allow-suid"`
 
+	// RandomizeVASpace controls address space layout randomization for the
+	// sandbox. Valid values are 0 (disabled) and 2 (enabled).
+	RandomizeVASpace int `flag:"randomize-va-space"`
+
 	// UseCPUNums causes the sentry to use KVM CPU numbers as CPU numbers in the
 	// sentry. This is necessary to support features like rseq.
 	UseCPUNums bool `flag:"kvm-use-cpu-nums"`
@@ -672,6 +676,9 @@ func (c *Config) Validate() error {
 	}
 	if c.PasstBinary != "" && !filepath.IsAbs(c.PasstBinary) {
 		return fmt.Errorf("passt-binary must be an absolute path, got %q", c.PasstBinary)
+	}
+	if c.RandomizeVASpace != 0 && c.RandomizeVASpace != 2 {
+		return fmt.Errorf("randomize-va-space must be 0 or 2, got: %d", c.RandomizeVASpace)
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)

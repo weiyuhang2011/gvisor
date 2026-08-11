@@ -289,7 +289,7 @@ func mmapRand(max uint64) hostarch.Addr {
 }
 
 // NewMmapLayout implements Context.NewMmapLayout consistently with Linux.
-func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (MmapLayout, error) {
+func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet, randomize bool) (MmapLayout, error) {
 	min, ok := min.RoundUp()
 	if !ok {
 		return MmapLayout{}, unix.EINVAL
@@ -331,7 +331,13 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 		}
 	}
 
-	rnd := mmapRand(uint64(maxRand))
+	// randomize_va_space == 0 disables ASLR: mmap bases are placed at fixed
+	// positions. The gap reservation (maxRand) is retained so the layout
+	// stays valid regardless.
+	rnd := hostarch.Addr(0)
+	if randomize {
+		rnd = mmapRand(uint64(maxRand))
+	}
 	l := MmapLayout{
 		MinAddr: min,
 		MaxAddr: max,
@@ -354,7 +360,7 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 }
 
 // PIELoadAddress implements Context.PIELoadAddress.
-func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
+func (c *Context64) PIELoadAddress(l MmapLayout, randomize bool) hostarch.Addr {
 	base := preferredPIELoadAddr
 	max, ok := base.AddLength(uint64(maxMmapRand64))
 	if !ok {
@@ -369,6 +375,9 @@ func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
 		base = l.TopDownBase / 3 * 2
 	}
 
+	if !randomize {
+		return base
+	}
 	return base + mmapRand(uint64(maxMmapRand64))
 }
 

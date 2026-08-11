@@ -210,13 +210,16 @@ type contextInterface interface {
 
 	// NewMmapLayout returns a layout for a new MM, where MinAddr for the
 	// returned layout must be no lower than min, and MaxAddr for the returned
-	// layout must be no higher than max. Repeated calls to NewMmapLayout may
-	// return different layouts.
-	NewMmapLayout(min, max hostarch.Addr, limits *limits.LimitSet) (MmapLayout, error)
+	// layout must be no higher than max. If randomize is true, mmap base
+	// addresses are randomized (ASLR); otherwise they are placed at fixed
+	// positions, matching Linux's randomize_va_space == 0. Repeated calls to
+	// NewMmapLayout may return different layouts when randomize is true.
+	NewMmapLayout(min, max hostarch.Addr, limits *limits.LimitSet, randomize bool) (MmapLayout, error)
 
 	// PIELoadAddress returns a preferred load address for a
-	// position-independent executable within l.
-	PIELoadAddress(l MmapLayout) hostarch.Addr
+	// position-independent executable within l. If randomize is true, the
+	// address is randomized (ASLR); otherwise a fixed address is returned.
+	PIELoadAddress(l MmapLayout, randomize bool) hostarch.Addr
 
 	// Hack around our package dependences being too broken to support the
 	// equivalent of arch_ptrace():

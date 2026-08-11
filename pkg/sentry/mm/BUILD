@@ -128,6 +128,7 @@ go_library(
         "aio_context_state.go",
         "aio_manager_mutex.go",
         "aio_mappable_refs.go",
+        "context.go",
         "debug.go",
         "io.go",
         "io_list.go",

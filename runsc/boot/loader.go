@@ -960,20 +960,21 @@ func New(args Args) (*Loader, error) {
 	// Initiate the Kernel object, which is required by the Context passed
 	// to createVFS in order to mount (among other things) procfs.
 	if err = l.k.Init(kernel.InitKernelArgs{
-		FeatureSet:           cpufs.Fixed(),
-		Timekeeper:           tk,
-		RootUserNamespace:    rootUserNs,
-		RootNetworkNamespace: netns,
-		ApplicationCores:     uint(args.NumCPU),
-		Vdso:                 vdso,
-		VdsoParams:           params,
-		RootUTSNamespace:     kernel.NewUTSNamespace(args.Spec.Hostname, args.Spec.Domainname, rootUserNs),
-		RootIPCNamespace:     kernel.NewIPCNamespace(rootUserNs),
-		RootPIDNamespace:     kernel.NewRootPIDNamespace(rootUserNs),
-		MaxFDLimit:           maxFDLimit,
-		Cgroup2FSInit:        cgroup2fs.NewFilesystem,
-		SignalUnkillable:     signalUnkillablePolicy(args.Conf.SignalUnkillablePolicy),
-		DumpGoroutinesSignal: linux.Signal(args.Conf.DumpGoroutinesSignal),
+		FeatureSet:                       cpufs.Fixed(),
+		Timekeeper:                       tk,
+		RootUserNamespace:                rootUserNs,
+		RootNetworkNamespace:             netns,
+		ApplicationCores:                 uint(args.NumCPU),
+		DisableAddressSpaceRandomization: args.Conf.RandomizeVASpace == 0,
+		Vdso:                             vdso,
+		VdsoParams:                       params,
+		RootUTSNamespace:                 kernel.NewUTSNamespace(args.Spec.Hostname, args.Spec.Domainname, rootUserNs),
+		RootIPCNamespace:                 kernel.NewIPCNamespace(rootUserNs),
+		RootPIDNamespace:                 kernel.NewRootPIDNamespace(rootUserNs),
+		MaxFDLimit:                       maxFDLimit,
+		Cgroup2FSInit:                    cgroup2fs.NewFilesystem,
+		SignalUnkillable:                 signalUnkillablePolicy(args.Conf.SignalUnkillablePolicy),
+		DumpGoroutinesSignal:             linux.Signal(args.Conf.DumpGoroutinesSignal),
 	}); err != nil {
 		return nil, fmt.Errorf("initializing kernel: %w", err)
 	}

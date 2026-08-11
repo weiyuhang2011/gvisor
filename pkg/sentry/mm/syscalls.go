@@ -293,8 +293,12 @@ func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, erro
 	ctx.Debugf("Allocating stack with size of %v bytes", sz)
 
 	// Determine the stack's desired location. Unlike Linux, address
-	// randomization can't be disabled.
-	stackEnd := mm.layout.MaxAddr - hostarch.Addr(rand.Int63n(int64(mm.layout.MaxStackRand))).RoundDown()
+	// randomization can't be reduced below page granularity, but it can be
+	// disabled entirely via /proc/sys/kernel/randomize_va_space == 0.
+	stackEnd := mm.layout.MaxAddr
+	if AddressSpaceRandomizationEnabled(ctx) {
+		stackEnd -= hostarch.Addr(rand.Int63n(int64(mm.layout.MaxStackRand))).RoundDown()
+	}
 	if stackEnd < szaddr {
 		return hostarch.AddrRange{}, linuxerr.ENOMEM
 	}

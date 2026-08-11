@@ -212,7 +212,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"overflowgid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowGID))),
 			"overflowuid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowUID))),
 			"pid_max":            fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", kernel.TasksLimit))),
-			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
+			"randomize_va_space": fs.newInode(ctx, root, 0444, &randomizeVASpaceData{kernel: k}),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
 			"shmall":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
 			"shmmax":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMMAX)),
@@ -364,6 +364,27 @@ var _ dynamicInode = (*mmapMinAddrData)(nil)
 func (d *mmapMinAddrData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	fmt.Fprintf(buf, "%d\n", d.k.Platform.MinUserAddress())
 	return nil
+}
+
+// randomizeVASpaceData implements vfs.DynamicBytesSource for
+// /proc/sys/kernel/randomize_va_space. The value reflects the immutable
+// sandbox configuration selected by --randomize-va-space.
+//
+// +stateify savable
+type randomizeVASpaceData struct {
+	kernfs.DynamicBytesFile
+
+	kernel *kernel.Kernel
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *randomizeVASpaceData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	value := 0
+	if d.kernel.AddressSpaceRandomizationEnabled() {
+		value = 2
+	}
+	_, err := fmt.Fprintf(buf, "%d\n", value)
+	return err
 }
 
 // hostnameData implements vfs.DynamicBytesSource for /proc/sys/kernel/hostname.
