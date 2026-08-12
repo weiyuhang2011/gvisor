@@ -40,10 +40,12 @@ application and the host kernel.
 %install
 install -d $RPM_BUILD_ROOT/%{_bindir}
 install -d $RPM_BUILD_ROOT/%{_libexecdir}/gvisor
+install -d $RPM_BUILD_ROOT/etc/containerd
 install -m 0755 -t $RPM_BUILD_ROOT/%{_bindir} runsc containerd-shim-runsc-v1
 install -d $RPM_BUILD_ROOT/%{_bindir}/gvisor-bin
 install -m 0755 -t $RPM_BUILD_ROOT/%{_bindir}/gvisor-bin gvisor-bin/*
 install -m 0755 -t $RPM_BUILD_ROOT/%{_libexecdir}/gvisor gvisor_config_containerd.sh
+install -m 0644 seccheck-falco.json $RPM_BUILD_ROOT/etc/containerd/seccheck.json
 
 %clean
 rm -rf $RPM_BUILD_ROOT
@@ -67,3 +69,4 @@ fi
 %{_bindir}/containerd-shim-runsc-v1
 %{_bindir}/gvisor-bin/
 %{_libexecdir}/gvisor/gvisor_config_containerd.sh
+/etc/containerd/seccheck.json

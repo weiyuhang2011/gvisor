@@ -47,6 +47,7 @@ rm -f ${BUILDPATH}/gvisor-bin/runsc-metric-server ${BUILDPATH}/gvisor-bin/checkp
 cp ${BASEDIR}/gvisor_config_containerd.sh ${BUILDPATH}/
 sed -i "s|INSTALLER_IMAGE|${INSTALLER_IMAGE}|" ${BUILDPATH}/gvisor_config_containerd.sh
 cp ${BASEDIR}/gvisor_config_containerd.py ${BUILDPATH}/
+cp ${BASEDIR}/seccheck-falco.json ${BUILDPATH}/
 
 # Build RPM.
 temp_dir_name=$(mktemp_or_die -d /tmp/gvisor.XXXXXXXX)

@@ -1,0 +1,147 @@
+{
+  "trace_session": {
+    "name": "Default",
+    "points": [
+      {
+        "name": "container/start",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "sentry/clone",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "sentry/execve",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "sentry/exit_notify_parent",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "sentry/task_exit",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "syscall/connect/enter",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "syscall/connect/exit",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "syscall/sysno/62/exit",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "syscall/sysno/200/exit",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      },
+      {
+        "name": "syscall/sysno/234/exit",
+        "context_fields": [
+          "time",
+          "thread_id",
+          "task_start_time",
+          "group_id",
+          "thread_group_start_time",
+          "parent_thread_group_id",
+          "container_id",
+          "process_name"
+        ]
+      }
+    ],
+    "sinks": [
+      {
+        "name": "remote",
+        "config": {
+          "endpoint": "/run/falco-gvisor/seccheck.sock",
+          "retries": 3
+        },
+        "ignore_setup_error": true
+      }
+    ]
+  }
+}
