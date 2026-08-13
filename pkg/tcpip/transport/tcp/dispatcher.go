@@ -340,12 +340,18 @@ func (p *processor) drainQueue() bool {
 		if retrying {
 			blocked = nil
 		}
+		if !ep.hasQueuedWork() {
+			continue
+		}
+		// Deliver any transport error deferred while the endpoint was owned by
+		// a user goroutine before processing queued segments.
+		ep.handlePendingTransportError()
 		if ep.segmentQueue.empty() {
 			continue
 		}
 		acquired := processEndpoint(ep)
 		// UnlockUser queues the endpoint itself when a syscall holds it.
-		if ep.segmentQueue.empty() || ep.isOwnedByUser() {
+		if !ep.hasQueuedWork() || ep.isOwnedByUser() {
 			continue
 		}
 		queued := p.epQ.enqueue(ep)

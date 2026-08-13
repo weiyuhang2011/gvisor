@@ -359,12 +359,20 @@ func TestConnectICMPError(t *testing.T) {
 	waitFor("endpoint registration", func() bool {
 		return c.Stack().FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1) != nil
 	})
+	icmpDelivered := make(chan struct{})
 	wg.Go(func() {
 		c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
+		close(icmpDelivered)
 	})
-	waitFor("queued ICMP error", func() bool { return ep.SocketOptions().PeekErr() != nil })
+	select {
+	case <-icmpDelivered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ICMP delivery blocked during Connect")
+	}
+	// Transport errors are processed after Connect releases the endpoint.
 	resumeHandshake()
 	wg.Wait()
+	waitFor("queued ICMP error", func() bool { return ep.SocketOptions().PeekErr() != nil })
 	sockErr := ep.SocketOptions().DequeueErr()
 	defer sockErr.Payload.Release()
 	if got, want := sockErr.Offender.Port, uint16(context.StackPort); got != want {
