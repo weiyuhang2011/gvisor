@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/pcisysfs"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -67,6 +68,9 @@ type InternalData struct {
 	// RDMA device topology (/sys/devices/pci..., /sys/class/infiniband*,
 	// /sys/class/net, /sys/class/pci_bus, /sys/bus/pci/devices) is constructed.
 	RDMASysfs *rdma.Snapshot
+	// PCISysfs is a host PCI topology snapshot used by NVIDIA-only
+	// sandboxes. It is mutually exclusive with RDMASysfs.
+	PCISysfs *pcisysfs.Snapshot
 	// TestSysfsPathPrefix is a prefix for the sysfs paths. It is useful for
 	// unit testing.
 	TestSysfsPathPrefix string
@@ -146,6 +150,12 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	kernelSub := kernelDir(ctx, fs, creds)      // /sys/kernel
 	if opts.InternalData != nil {
 		idata := opts.InternalData.(*InternalData)
+		if idata.PCISysfs != nil && idata.RDMASysfs != nil {
+			return nil, nil, fmt.Errorf("RDMA and PCI-only sysfs snapshots are mutually exclusive")
+		}
+		if idata.PCISysfs != nil && idata.EnableTPUProxyPaths {
+			return nil, nil, fmt.Errorf("TPU and PCI-only sysfs snapshots are mutually exclusive")
+		}
 		fs.productName = idata.ProductName
 		if idata.EnableTPUProxyPaths {
 			fs.enableTPUProxyPaths = true
@@ -212,6 +222,22 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			}
 			for name, sub := range rdmaDirs.busPCIDrivers {
 				pciDrivers[name] = sub
+			}
+		}
+		if idata.PCISysfs != nil {
+			pciDirs, err := fs.newPCISnapshotSysfs(ctx, creds, idata.PCISysfs)
+			if err != nil {
+				return nil, nil, err
+			}
+			for name, sub := range pciDirs.devices {
+				if _, ok := devicesSub[name]; ok {
+					return nil, nil, fmt.Errorf("TPU proxy and PCI sysfs both populate /sys/devices/%s", name)
+				}
+				devicesSub[name] = sub
+			}
+			classSub["pci_bus"] = fs.newDir(ctx, creds, defaultSysDirMode, pciDirs.classPCIBus)
+			for name, sub := range pciDirs.busPCIDevices {
+				pciDevices[name] = sub
 			}
 		}
 	}

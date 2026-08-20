@@ -59,6 +59,7 @@ go_library(
         "//pkg/log",
         "//pkg/memutil",
         "//pkg/metric",
+        "//pkg/pcisysfs",
         "//pkg/pinring",
         "//pkg/rand",
         "//pkg/rdma",

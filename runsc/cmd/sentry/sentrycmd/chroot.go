@@ -186,6 +186,13 @@ func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) err
 	if err := rdmaSysfsUpdateChroot(chroot, spec, conf); err != nil {
 		return fmt.Errorf("error configuring chroot for RDMA sysfs: %w", err)
 	}
+	_, rdmaSnapshotStatErr := os.Stat(filepath.Join(chroot, rdma.Path))
+	if rdmaSnapshotStatErr != nil && !os.IsNotExist(rdmaSnapshotStatErr) {
+		return fmt.Errorf("checking RDMA sysfs snapshot: %w", rdmaSnapshotStatErr)
+	}
+	if err := nvidiaPCISysfsUpdateChroot(chroot, spec, conf, rdmaSnapshotStatErr == nil); err != nil {
+		return fmt.Errorf("error configuring chroot for NVIDIA PCI sysfs: %w", err)
+	}
 
 	if err := specutils.SafeMount("", chroot, "",
 		unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC,

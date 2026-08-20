@@ -38,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
+	"gvisor.dev/gvisor/pkg/pcisysfs"
 	"gvisor.dev/gvisor/pkg/prometheus"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/ring0"
@@ -714,6 +715,13 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		}
 		timer.Reached("RDMA snapshot loaded")
 	}
+	var pciSnap *pcisysfs.Snapshot
+	if specutils.NVProxyEnabled(spec, conf) && rdmaSnap == nil {
+		if pciSnap, err = pcisysfs.Load(pcisysfs.Path); err != nil {
+			util.Fatalf("loading NVIDIA PCI sysfs snapshot: %v", err)
+		}
+		timer.Reached("NVIDIA PCI snapshot loaded")
+	}
 
 	// Create the loader.
 	bootArgs := boot.Args{
@@ -739,6 +747,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		TotalMem:            b.totalMem,
 		UserLogFD:           b.userLogFD,
 		RDMASysfs:           rdmaSnap,
+		PCISysfs:            pciSnap,
 		ProductName:         b.productName,
 		PodInitConfigFD:     b.podInitConfigFD,
 		SinkFDs:             b.sinkFDs.GetArray(),

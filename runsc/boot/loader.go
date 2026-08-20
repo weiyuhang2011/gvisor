@@ -41,6 +41,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/metric"
+	"gvisor.dev/gvisor/pkg/pcisysfs"
 	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/rdma"
@@ -259,6 +260,9 @@ type Loader struct {
 	// rdmaSysfs is the host sysfs snapshot for RDMA device topology, or
 	// nil when disabled.
 	rdmaSysfs *rdma.Snapshot
+	// pciSysfs is the host PCI snapshot for NVIDIA-only topology, or nil when
+	// disabled. It is mutually exclusive with rdmaSysfs.
+	pciSysfs *pcisysfs.Snapshot
 
 	// cpuQuota and cpuPeriod are the raw host CFS settings that should be
 	// exposed through sandbox cgroupfs.
@@ -557,6 +561,9 @@ type Args struct {
 	// RDMASysfs is the host sysfs snapshot for RDMA device topology, or
 	// nil when disabled.
 	RDMASysfs *rdma.Snapshot
+	// PCISysfs is the host PCI snapshot for NVIDIA-only topology, or nil when
+	// disabled. It is mutually exclusive with RDMASysfs.
+	PCISysfs *pcisysfs.Snapshot
 	// PodInitConfigFD is the file descriptor to a file passed in the
 	//	--pod-init-config flag
 	PodInitConfigFD int
@@ -732,6 +739,7 @@ func New(args Args) (*Loader, error) {
 		startupTimer:          args.StartupTimer,
 		productName:           args.ProductName,
 		rdmaSysfs:             args.RDMASysfs,
+		pciSysfs:              args.PCISysfs,
 		cpuQuota:              args.CPUQuota,
 		cpuPeriod:             args.CPUPeriod,
 		hostTHP:               args.HostTHP,

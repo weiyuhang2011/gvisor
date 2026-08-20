@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/pcisysfs"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/sys"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
@@ -902,5 +903,69 @@ func TestRDMASysfs(t *testing.T) {
 	// host's errno.
 	if _, err := readTestFile(s, nicLeaf+"/net/eth1/speed"); !errors.Is(err, unix.EINVAL) {
 		t.Errorf("reading speed of a down link returned %v, want EINVAL", err)
+	}
+}
+
+// NVIDIA-only PCI snapshots build a canonical PCI tree without RDMA class entries.
+func TestPCISnapshotSysfs(t *testing.T) {
+	s := newTestSystemWithInternalData(t, &sys.InternalData{PCISysfs: &pcisysfs.Snapshot{Nodes: []pcisysfs.Node{
+		{Path: "devices/pci0000:00", Attrs: map[string]string{}},
+		{Path: "devices/pci0000:00/0000:00:01.0", Attrs: map[string]string{"class": "0x060400\n"}},
+		{Path: "devices/pci0000:00/0000:00:01.0/0000:01:00.0", Attrs: map[string]string{
+			"class": "0x030200\n", "vendor": "0x10de\n", "numa_node": "1\n", "local_cpulist": "96-191\n",
+		}},
+		{Path: "devices/pci0000:80", Attrs: map[string]string{}},
+		{Path: "devices/pci0000:80/0000:80:01.0", Attrs: map[string]string{"class": "0x060400\n"}},
+		{Path: "devices/pci0000:80/0000:80:01.0/0000:81:00.0", Attrs: map[string]string{
+			"class": "0x030200\n", "vendor": "0x10de\n", "numa_node": "1\n", "local_cpulist": "96-191\n",
+		}},
+	}}})
+	defer s.Destroy()
+
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/bus/pci/devices")), map[string]testutil.DirentType{
+		"0000:00:01.0": linux.DT_LNK,
+		"0000:01:00.0": linux.DT_LNK,
+		"0000:80:01.0": linux.DT_LNK,
+		"0000:81:00.0": linux.DT_LNK,
+	})
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/class/pci_bus")), map[string]testutil.DirentType{
+		"0000:00": linux.DT_LNK,
+		"0000:01": linux.DT_LNK,
+		"0000:80": linux.DT_LNK,
+		"0000:81": linux.DT_LNK,
+	})
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/devices/pci0000:00/0000:00:01.0/0000:01:00.0")), map[string]testutil.DirentType{
+		"class":         linux.DT_REG,
+		"vendor":        linux.DT_REG,
+		"numa_node":     linux.DT_REG,
+		"local_cpulist": linux.DT_REG,
+		"subsystem":     linux.DT_LNK,
+	})
+
+	if got, err := readTestFile(s, "/devices/pci0000:00/0000:00:01.0/0000:01:00.0/numa_node"); err != nil {
+		t.Fatal(err)
+	} else if got != "0\n" {
+		t.Fatalf("numa_node = %q, want %q", got, "0\n")
+	}
+	wantCPUList := "0\n"
+	if cores := kernel.KernelFromContext(s.Ctx).ApplicationCores(); cores > 1 {
+		wantCPUList = fmt.Sprintf("0-%d\n", cores-1)
+	}
+	for p, want := range map[string]string{
+		// Both symlink farms must resolve back into the canonical endpoint.
+		"/bus/pci/devices/0000:01:00.0/vendor":             "0x10de\n",
+		"/class/pci_bus/0000:01/../../0000:01:00.0/vendor": "0x10de\n",
+		"/bus/pci/devices/0000:81:00.0/local_cpulist":      wantCPUList,
+	} {
+		got, err := readTestFile(s, p)
+		if err != nil {
+			t.Fatalf("reading %q: %v", p, err)
+		}
+		if got != want {
+			t.Errorf("%q contains %q, want %q", p, got, want)
+		}
+	}
+	if got, err := readTestFile(s, "/class/infiniband"); err == nil {
+		t.Fatalf("unexpected RDMA class contents: %q", got)
 	}
 }

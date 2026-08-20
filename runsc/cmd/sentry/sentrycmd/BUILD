@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "boot.go",
         "chroot.go",
+        "nvidia_pci.go",
         "nvproxy.go",
         "syscalls.go",
     ],
@@ -25,6 +26,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/metric",
+        "//pkg/pcisysfs",
         "//pkg/prometheus",
         "//pkg/rdma",
         "//pkg/ring0",
@@ -56,9 +58,13 @@ go_library(
 go_test(
     name = "sentrycmd_test",
     size = "small",
-    srcs = ["chroot_test.go"],
+    srcs = [
+        "chroot_test.go",
+        "nvidia_pci_test.go",
+    ],
     embed = [":sentrycmd"],
     deps = [
+        "//pkg/pcisysfs",
         "//runsc/config",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
