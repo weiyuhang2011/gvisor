@@ -103,11 +103,13 @@ trap "rm -rf ${temp_dir_name}" EXIT HUP TERM
 # containerd config somehow, which means all settings in original /etc/containerd/config.toml will be lost
 containerd config dump > "${temp_dir_name}/config.toml"
 cp "${temp_dir_name}/config.toml" /etc/containerd/config.toml.old
-# Copy existing sandbox-runtime-gvisor.toml to temp dir so the Python script
-# can detect unchanged content and avoid unnecessary RESTART_NEEDED.
-if [ -f /etc/containerd/sandbox-runtime-gvisor.toml ]; then
-    cp /etc/containerd/sandbox-runtime-gvisor.toml "${temp_dir_name}/"
-fi
+# Copy existing CPU/GPU runtime configs so the Python script can detect
+# unchanged content and avoid unnecessary RESTART_NEEDED.
+for runtime_cfg in sandbox-runtime-gvisor.toml sandbox-runtime-gvisor-gpu.toml; do
+    if [ -f "/etc/containerd/${runtime_cfg}" ]; then
+        cp "/etc/containerd/${runtime_cfg}" "${temp_dir_name}/"
+    fi
+done
 pull_image INSTALLER_IMAGE
 
 # Clean up any stale gvisor-installer containers from previous runs.
@@ -135,10 +137,23 @@ kubelet_root_dir=$(detect_kubelet_root_dir)
 kubelet_args=()
 if [ -n "${kubelet_root_dir}" ]; then
     echo "Detected kubelet root dir: ${kubelet_root_dir}"
-    kubelet_args=(--kubelet-root-dir "${kubelet_root_dir}")
 else
-    echo "kubelet root dir not detected, shim will use the default /var/lib/kubelet"
+    kubelet_root_dir="/data/var/lib/kubelet"
+    echo "kubelet root dir not detected, using default: ${kubelet_root_dir}"
 fi
+kubelet_args=(--kubelet-root-dir "${kubelet_root_dir}")
+
+# Put panic logs at the root of the kubelet data disk. If findmnt fails, use
+# the first directory in kubelet root-dir (e.g. /data/var/lib/kubelet -> /data).
+mount_point=$(findmnt --first-only -n -o TARGET -T "${kubelet_root_dir}" 2>/dev/null || true)
+if [ -z "${mount_point}" ]; then
+    mount_point="${kubelet_root_dir#/}"
+    mount_point="/${mount_point%%/*}"
+    echo "WARN: findmnt failed for '${kubelet_root_dir}', falling back to '${mount_point}'" >&2
+fi
+panic_log_dir="${mount_point%/}/gvisor/logs/panics"
+echo "gVisor panic logs will be stored under: ${panic_log_dir}"
+panic_args=(--panic-log-dir "${panic_log_dir}")
 
 # Run the installer container.
 # Exit codes: 0 = success, non-zero = error.
@@ -149,7 +164,7 @@ ctr -n k8s.io run \
   type=bind,src="${temp_dir_name}",dst=/etc/containerd,options=rbind:rw \
   INSTALLER_IMAGE \
   "${installer_name}" \
-  python3 /gvisor_config_containerd.py "${kubelet_args[@]}" "$@" \
+  python3 /gvisor_config_containerd.py "${kubelet_args[@]}" "${panic_args[@]}" "$@" \
   || die 1 "gvisor config installer failed."
 
 # Always apply config files (idempotent when unchanged).

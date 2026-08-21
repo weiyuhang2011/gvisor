@@ -101,6 +101,20 @@ func (f *Agency) DonateDebugLogFile(flag, logPattern string, opts log.FileOpts) 
 	return nil
 }
 
+// DonatePanicLogFile opens and donates the Sentry panic log, returning its
+// expanded path. It is a noop if logPattern is empty.
+func (f *Agency) DonatePanicLogFile(logPattern string, opts log.FileOpts) (string, error) {
+	if logPattern == "" {
+		return "", nil
+	}
+	file, err := specutils.OpenDebugLogFile(logPattern, opts)
+	if err != nil {
+		return "", err
+	}
+	f.DonateAndClose("panic-log-fd", file)
+	return file.Name(), nil
+}
+
 // Transfer sets up all files and flags to cmd. It can be called multiple times
 // to partially transfer files to cmd.
 func (f *Agency) Transfer(cmd *exec.Cmd, nextFD int) int {

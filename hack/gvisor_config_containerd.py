@@ -254,6 +254,18 @@ def save_cfg(cfg: dict, path: str) -> bool:  # save cfg to path
         return False
     return True
 
+def _deep_merge(dst: dict, src: dict) -> None:
+    """Merge src into dst in place, recursing into nested dicts.
+
+    Mirrors _is_subset's semantics: only keys present in src are touched,
+    so extra fields already in dst (e.g. added by other tooling) survive.
+    """
+    for key, value in src.items():
+        if isinstance(value, dict) and isinstance(dst.get(key), dict):
+            _deep_merge(dst[key], value)
+        else:
+            dst[key] = value
+
 def _is_subset(expected: dict, actual: dict) -> bool:
     """Check if all keys/values in expected exist and match in actual (recursive)."""
     for key, value in expected.items():
@@ -313,36 +325,36 @@ def load_and_modify_containerd_toml(path: str) -> tuple:
             existing = runtimes[runtime_name]
             if not _is_subset(runtime_config, existing):
                 changed = True
-                existing.update(runtime_config)
+                _deep_merge(existing, runtime_config)
 
     return cfg, changed
 
-def render_runtime_config(content: str, kubelet_root_dir: str) -> str:
-    """Inject `kubelet_root_dir` into a shim config's top-level keys.
-
-    The key must precede the [runsc_config] table to stay valid TOML, so we
-    insert it right after the binary_name line. Empty kubelet_root_dir leaves
-    content untouched (shim falls back to the default /var/lib/kubelet).
-    """
-    if not kubelet_root_dir:
-        return content
+def render_runtime_config(content: str, kubelet_root_dir: str, panic_log_dir: str = "") -> str:
+    """Inject kubelet root and panic-log settings into a runtime config."""
+    panic_path = panic_log_dir.rstrip("/") + "/panic.%TIMESTAMP%.%ID%.log"
     out = []
     for line in content.split("\n"):
         out.append(line)
-        if line.startswith("binary_name"):
+        if kubelet_root_dir and line.startswith("binary_name"):
             out.append('kubelet_root_dir = "%s"' % kubelet_root_dir)
+        if panic_log_dir and line.strip() == "[runsc_config]":
+            out.append('  panic-log = "%s"' % panic_path)
     return "\n".join(out)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--containerd-config', type=str, help="config path, default: " + CONTAINERD_CONFIG, nargs = '?', default = CONTAINERD_CONFIG)
     parser.add_argument('--kubelet-root-dir', type=str, default="/data/var/lib/kubelet",
-                        help="kubelet --root-dir; defaults to /data/var/lib/kubelet for production.")
+                        help="kubelet --root-dir; defaults to /data/var/lib/kubelet.")
+    parser.add_argument('--panic-log-dir', type=str, default="",
+                        help="directory for centralized gVisor panic logs; when set, a "
+                             "panic-log entry is injected into every runsc runtime config. "
+                             "The host installer resolves this to the kubelet data disk.")
     args = parser.parse_args()
 
     sandbox_changed = False
     for cfg_path, cfg_content in runsc_runtime_configs.items():
-        rendered = render_runtime_config(cfg_content, args.kubelet_root_dir)
+        rendered = render_runtime_config(cfg_content, args.kubelet_root_dir, args.panic_log_dir)
         success, changed = create_sandbox_runtime_toml(cfg_path, rendered)
         if not success:
             print("Failed to create sandbox runtime toml: %s" % cfg_path)

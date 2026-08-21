@@ -251,6 +251,10 @@ type Sandbox struct {
 	// the network mode that the sandbox network namespace was created for.
 	PasstBinary string `json:"passtBinary,omitempty"`
 
+	// PanicLogPath is the expanded host path of the Sentry panic log. It is
+	// removed when empty after the sandbox stops.
+	PanicLogPath string `json:"panicLogPath,omitempty"`
+
 	// rootDir is the same as config.Config.RootDir. It represents the runtime
 	// root directory being used by the current runsc invocation. It's not saved
 	// to json, because the RootDir can change across runsc invocations.
@@ -1275,9 +1279,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 	}
 	lfOpts.Command = "panic"
-	if err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts); err != nil {
+	panicLogPath, err := donations.DonatePanicLogFile(conf.PanicLog, lfOpts)
+	if err != nil {
 		return fmt.Errorf("donating panic log file: %w", err)
 	}
+	s.PanicLogPath = panicLogPath
 	covFilename := conf.CoverageReport
 	if covFilename == "" {
 		covFilename = os.Getenv("GO_COVERAGE_FILE")
@@ -2107,6 +2113,7 @@ func (s *Sandbox) destroy() error {
 
 	s.stopNetgofer()
 
+	s.removeEmptyPanicLog()
 	return nil
 }
 
@@ -2231,6 +2238,21 @@ func (s *Sandbox) reapNetgoferBackground(pid int, stopped chan struct{}) {
 			break
 		}
 	}()
+}
+
+// removeEmptyPanicLog removes the Sentry panic log when no panic was written.
+func (s *Sandbox) removeEmptyPanicLog() {
+	if s.PanicLogPath == "" {
+		return
+	}
+	info, err := os.Stat(s.PanicLogPath)
+	if err == nil && info.Size() == 0 {
+		if err := os.Remove(s.PanicLogPath); err != nil && !os.IsNotExist(err) {
+			log.Warningf("Failed to remove empty panic log %q: %v", s.PanicLogPath, err)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		log.Warningf("Failed to stat panic log %q: %v", s.PanicLogPath, err)
+	}
 }
 
 // SignalContainer sends the signal to a container in the sandbox. If all is
