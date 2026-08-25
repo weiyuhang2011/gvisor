@@ -27,6 +27,7 @@ SANDBOX_RUNTIME_CONFIG_CONTENT = """binary_name = "/usr/bin/runb"
   allow-packet-socket-write = "true"
   file-access = "exclusive"
   file-access-mounts = "exclusive"
+  panic-signal = "12"
 """
 
 # Sandbox runtime configuration file content with nvproxy (GPU + gVisor)
@@ -43,6 +44,7 @@ SANDBOX_RUNTIME_GPU_CONFIG_CONTENT = """binary_name = "/usr/bin/runb"
   allow-packet-socket-write = "true"
   file-access = "exclusive"
   file-access-mounts = "exclusive"
+  panic-signal = "12"
 """
 
 runsc_runtimes = {
