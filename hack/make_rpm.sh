@@ -37,7 +37,8 @@ mktemp_or_die() {
 # Compile binaries.
 mkdir -p ${BUILDPATH}
 rm -rf ${BUILDPATH}/*
-make copy TARGETS=//:release DESTINATION=${BUILDPATH}
+DEBUG_BAZEL_OPTIONS="--strip=never"
+make copy OPTIONS="${DEBUG_BAZEL_OPTIONS}" TARGETS=//:release DESTINATION=${BUILDPATH}
 
 # Keep only sidecars required to boot a sandbox under STRICT (gvisor_sentry + prewarmer).
 rm -f ${BUILDPATH}/gvisor-bin/runsc-metric-server ${BUILDPATH}/gvisor-bin/checkpointgofer
@@ -53,7 +54,7 @@ trap "rm -rf ${temp_dir_name}" EXIT HUP TERM
 mkdir -p ${temp_dir_name}/{BUILD,RPMS,SRPMS,SPECS,SOURCES}
 cp ${BASEDIR}/gvisor.spec ${temp_dir_name}/SPECS/
 tar -zcf ${temp_dir_name}/SOURCES/gvisor.tar.gz -C${BUILDPATH} .
-rpmbuild --define "debug_package %{nil}" --define "__os_install_post %{nil}" --define "_topdir ${temp_dir_name}" --define "version ${VERSION}" -ba ${temp_dir_name}/SPECS/gvisor.spec
+rpmbuild --define "_topdir ${temp_dir_name}" --define "version ${VERSION}" -ba ${temp_dir_name}/SPECS/gvisor.spec
 cp ${temp_dir_name}/RPMS/x86_64/* .
 
 # Docker build.

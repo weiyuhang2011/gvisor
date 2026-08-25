@@ -9,6 +9,18 @@ BuildArch:      x86_64
 Group:          Development/Tools
 Source0:        gvisor.tar.gz
 
+# TencentOS Server 3's rpm-build/debugedit cannot rewrite source paths in Go's
+# DWARF 5. Skip the optional debugsource package; debuginfo retains all symbols.
+%undefine _debugsource_packages
+
+# TencentOS Server 3's dwz cannot deduplicate Go's DWARF 5. This affects only
+# debuginfo size, not its symbol or source mappings.
+%undefine _find_debuginfo_dwz_opts
+
+# TencentOS Server 3's gdb-add-index cannot index Go's DWARF 5. GDB can scan
+# DWARF directly, so omitting the optional index affects startup performance.
+%undefine _include_gdb_index
+
 # gvisor-sentry-prewarmer is a 4KiB freestanding C stub built with
 # -Wl,--build-id=none so it fits in one page. RPM otherwise aborts when
 # generating .build-id links for that ELF.
