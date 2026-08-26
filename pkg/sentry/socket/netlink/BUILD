@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -39,5 +39,20 @@ go_library(
         "//pkg/syserr",
         "//pkg/usermem",
         "//pkg/waiter",
+    ],
+)
+
+go_test(
+    name = "netlink_test",
+    size = "small",
+    srcs = ["socket_test.go"],
+    embed = [":netlink"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/marshal/primitive",
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/unix/transport",
+        "//pkg/syserr",
     ],
 )

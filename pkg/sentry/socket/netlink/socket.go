@@ -899,19 +899,91 @@ func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.Cont
 	return nil
 }
 
+// nlmsgGoodSize is the target maximum size of a single netlink datagram
+// produced by gVisor dumps. 3776 is the common value of Linux's
+// NLMSG_GOODSIZE on 4 KiB-page builds (PAGE_SIZE minus skb_shared_info
+// overhead); it is not an ABI constant and varies with page size and kernel
+// version. gVisor fixes it as a conservative, kernel-version-independent
+// constant: the compatibility constraint is on the receiver side, where
+// glibc's getifaddrs uses a 4096-byte receive buffer, so any split point
+// comfortably below 4096 avoids MSG_TRUNC.
+const nlmsgGoodSize = 3776
+
+// splitDatagrams packs finalized netlink messages into datagrams of at most
+// maxSize bytes each, preserving message order. A message that alone
+// exceeds maxSize is placed in its own datagram, as netlink messages are
+// indivisible (cf. net/netlink/af_netlink.c:netlink_dump, which allocs one
+// skb per ~NLMSG_GOODSIZE-worth of messages).
+func splitDatagrams(msgs [][]byte, maxSize int) [][][]byte {
+	var datagrams [][][]byte
+	var bufs [][]byte
+	size := 0
+	for _, b := range msgs {
+		if size > 0 && size+len(b) > maxSize {
+			datagrams = append(datagrams, bufs)
+			bufs = nil
+			size = 0
+		}
+		bufs = append(bufs, b)
+		size += len(b)
+	}
+	if len(bufs) > 0 {
+		datagrams = append(datagrams, bufs)
+	}
+	return datagrams
+}
+
+// sendDatagram sends a single datagram of a dump response. Unlike sendBufs
+// (used for event notifications, where loss is acceptable), errors are
+// never swallowed: a full receive queue is reported as ENOBUFS, matching
+// Linux's ENOBUFS-on-overrun semantics, so that a dump that cannot be
+// delivered fails visibly instead of being silently truncated.
+func (s *Socket) sendDatagram(ctx context.Context, bufs [][]byte, cms transport.ControlMessages) *syserr.Error {
+	from := transport.Address{Addr: strconv.FormatUint(0, 10)}
+	_, notify, err := s.connection.Send(ctx, bufs, cms, from)
+	if notify {
+		s.connection.NotifyDataReady()
+	}
+	if err == syserr.ErrWouldBlock {
+		return syserr.ErrNoBufferSpace
+	}
+	return err
+}
+
 // SendResponse sends the kernel's response messages in ms back to userspace.
 func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr.Error {
-	// Linux combines multiple netlink messages into a single datagram.
-	bufs := make([][]byte, 0, len(ms.Messages))
-	for _, m := range ms.Messages {
-		bufs = append(bufs, m.Finalize())
-	}
 	cms := transport.ControlMessages{
 		Credentials: kernelCreds,
 	}
 
-	if len(bufs) > 0 {
-		if err := s.sendBufs(ctx, bufs, cms, 0 /* srcPort */); err != nil {
+	if !ms.Multi {
+		// Non-dump responses (single replies, ACKs, netfilter batch
+		// results, event notifications) are sent as a single datagram,
+		// preserving the historical behavior for these messages.
+		bufs := make([][]byte, 0, len(ms.Messages))
+		for _, m := range ms.Messages {
+			bufs = append(bufs, m.Finalize())
+		}
+		if len(bufs) > 0 {
+			if err := s.sendBufs(ctx, bufs, cms, 0 /* srcPort */); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Dumps are split into datagrams of at most nlmsgGoodSize bytes each.
+	// Any send error aborts the dump and propagates to the caller: with a
+	// full receive queue, returning ENOBUFS (and thus failing sendmsg) is
+	// strictly better than delivering a partial dump or dropping
+	// NLMSG_DONE, which would make the receiver wait forever for a
+	// terminator that never arrives.
+	finalized := make([][]byte, 0, len(ms.Messages))
+	for _, m := range ms.Messages {
+		finalized = append(finalized, m.Finalize())
+	}
+	for _, datagram := range splitDatagrams(finalized, nlmsgGoodSize) {
+		if err := s.sendDatagram(ctx, datagram, cms); err != nil {
 			return err
 		}
 	}
@@ -919,25 +991,19 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 	// N.B. multi-part messages should still send NLMSG_DONE even if
 	// nlmsg.MessageSet contains no messages.
 	//
-	// N.B. NLMSG_DONE is always sent in a different datagram. See
-	// net/netlink/af_netlink.c:netlink_dump.
-	if ms.Multi {
-		m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
-			Type:   linux.NLMSG_DONE,
-			Flags:  linux.NLM_F_MULTI,
-			Seq:    ms.Seq,
-			PortID: uint32(ms.PortID),
-		})
+	// N.B. gVisor sends NLMSG_DONE in its own datagram; Linux may instead
+	// pack it into the final dump skb when space remains.
+	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
+		Type:   linux.NLMSG_DONE,
+		Flags:  linux.NLM_F_MULTI,
+		Seq:    ms.Seq,
+		PortID: uint32(ms.PortID),
+	})
 
-		// Add the dump_done_errno payload.
-		m.Put(primitive.AllocateInt32(0))
+	// Add the dump_done_errno payload.
+	m.Put(primitive.AllocateInt32(0))
 
-		if err := s.sendBufs(ctx, [][]byte{m.Finalize()}, cms, 0 /* srcPort */); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return s.sendDatagram(ctx, [][]byte{m.Finalize()}, cms)
 }
 
 // DumpErrorMessage adds an error message to the message set.
