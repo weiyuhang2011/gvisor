@@ -343,7 +343,7 @@ func (fd *controlFDLisa) getParentFD() (int, string, error) {
 	// Unlike openat(2), openat2(2) fails with EINVAL when O_PATH is combined
 	// with flags other than O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW, so
 	// openFlags (which has O_NOCTTY) can't be used here.
-	parent, err := unix.Openat2(unix.AT_FDCWD, path.Dir(filePath), &unix.OpenHow{
+	parent, err := fsutil.Openat2(unix.AT_FDCWD, path.Dir(filePath), &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
 		Resolve: unix.RESOLVE_NO_SYMLINKS,
 	})

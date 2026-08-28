@@ -36,6 +36,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -1509,7 +1510,7 @@ func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc stri
 	}
 	defer unix.Close(dirFD)
 
-	filestoreFD, err := unix.Openat2(dirFD, fileName, &unix.OpenHow{
+	filestoreFD, err := fsutil.Openat2(dirFD, fileName, &unix.OpenHow{
 		Flags:   uint64(createFlags),
 		Mode:    0666,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,

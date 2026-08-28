@@ -38,6 +38,7 @@ import (
 	"github.com/opencontainers/runtime-spec/specs-go/features"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/runsc/config"
@@ -1039,7 +1040,7 @@ func CreateMountPointFile(dst string) error {
 		err error
 	)
 	for {
-		fd, err = unix.Openat2(unix.AT_FDCWD, dst, how)
+		fd, err = fsutil.OpenNoSymlinks(unix.AT_FDCWD, dst, how)
 		if err != unix.EINTR {
 			break
 		}

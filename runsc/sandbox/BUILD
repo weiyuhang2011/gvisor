@@ -29,6 +29,7 @@ go_library(
         "//pkg/control/server",
         "//pkg/coverage",
         "//pkg/fd",
+        "//pkg/fsutil",
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/metric:metric_go_proto",

@@ -45,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/coverage"
 	"gvisor.dev/gvisor/pkg/fd"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
@@ -814,7 +815,7 @@ func openCheckpointFile(dirFD int, dir, name string, flags int) (*os.File, error
 	if flags&unix.O_CREAT != 0 {
 		how.Mode = 0644
 	}
-	fd, err := unix.Openat2(dirFD, name, &how)
+	fd, err := fsutil.Openat2(dirFD, name, &how)
 	if err != nil {
 		return nil, err
 	}
