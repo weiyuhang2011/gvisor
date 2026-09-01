@@ -268,6 +268,7 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
 	if err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
+	rfs.Conf = fsRestoreConfigForCreate(spec, restoreConfig, rfs.Conf)
 
 	c, err := NewContainer(ctx, s.platform, &ContainerConfig{
 		ID:                 rfs.Create.ID,
@@ -345,7 +346,7 @@ func (s *runscService) Start(ctx context.Context, r *task.StartRequest) (*task.S
 
 	// Create already validated and froze the restore contract before starting
 	// the Sentry. Reuse it here so Start cannot observe a different contract.
-	if r.ExecID == "" && c.restoreConfig != nil {
+	if shouldConvertStartToRestore(r.ExecID, c.restoreConfig) {
 		log.L.Infof("restore config detected, converting start to restore with image path: %s", c.restoreConfig.ImagePath)
 		p, err := c.Restore(ctx, &extension.RestoreRequest{
 			Start: r,

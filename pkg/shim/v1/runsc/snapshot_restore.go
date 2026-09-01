@@ -19,10 +19,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"github.com/containerd/log"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // Restore annotation keys for the general Snapshot/Resume contract. They are
@@ -33,9 +34,8 @@ const (
 	// annoSnapshotID is the presence switch: if set, start is turned into a
 	// restore. If absent, the container cold starts as usual.
 	annoSnapshotID = "dev.gvisor.internal.snapshot.restore/snapshot-id"
-	// annoFormatVersion is the persisted-contract version, cross-checked
-	// against metadata and the shim's supported set.
-	annoFormatVersion = "dev.gvisor.internal.snapshot.restore/format-version"
+	// annoRestoreMode selects full or filesystem-only restore.
+	annoRestoreMode = "dev.gvisor.internal.snapshot.restore/restore-mode"
 	// annoImagePath is the host directory holding the checkpoint image.
 	annoImagePath = "dev.gvisor.internal.snapshot.restore/image-path"
 	// annoRunscVersion is the runsc --version string at checkpoint time
@@ -48,13 +48,16 @@ const (
 	// snapshotMetadataFile lives in the image directory and carries the frozen
 	// runsc flags to replay on restore.
 	snapshotMetadataFile = "metadata.json"
+
+	restoreModeFull       = "full"
+	restoreModeFilesystem = "filesystem"
 )
 
 // supportedSnapshotFormatVersions is the set of persisted-contract versions
 // this shim can restore. Keep in sync with checkpoint-service
 // internal.SupportedSnapshotFormatVersions. A snapshot whose format is not
 // listed is rejected rather than restored under a mismatched contract.
-var supportedSnapshotFormatVersions = map[int]bool{1: true}
+var supportedSnapshotFormatVersions = map[int]bool{1: true, 2: true}
 
 // snapshotMetadata mirrors the checkpoint-service metadata.json
 // (pkg/checkpoint-service/internal/metadata). Only the fields the shim
@@ -77,6 +80,9 @@ type snapshotMetadata struct {
 //     NOT fall back to a cold start. Restore semantics require recovering the
 //     requested memory state; a silent cold start would drop that state and
 //     hide the error.
+//
+// Filesystem-only restore applies the same rule to the requested filesystem
+// state.
 func getRestoreConfigFromAnnotation(annotations map[string]string) (*extension.RestoreConfig, error) {
 	if annotations == nil {
 		return nil, nil
@@ -88,18 +94,20 @@ func getRestoreConfigFromAnnotation(annotations map[string]string) (*extension.R
 
 	imagePath := annotations[annoImagePath]
 	runscBinPath := annotations[annoRunscBinPath]
-	formatVersionStr := annotations[annoFormatVersion]
-	if imagePath == "" || runscBinPath == "" || formatVersionStr == "" {
-		return nil, fmt.Errorf("snapshot %q restore annotations incomplete: image-path=%q runsc-bin-path=%q format-version=%q",
-			snapshotID, imagePath, runscBinPath, formatVersionStr)
+	if imagePath == "" || runscBinPath == "" {
+		return nil, fmt.Errorf("snapshot %q restore annotations incomplete: image-path=%q runsc-bin-path=%q",
+			snapshotID, imagePath, runscBinPath)
 	}
 
-	formatVersion, err := strconv.Atoi(formatVersionStr)
-	if err != nil {
-		return nil, fmt.Errorf("snapshot %q has invalid format-version %q: %w", snapshotID, formatVersionStr, err)
+	restoreMode := annotations[annoRestoreMode]
+	if restoreMode == "" {
+		restoreMode = restoreModeFull
 	}
-	if !supportedSnapshotFormatVersions[formatVersion] {
-		return nil, fmt.Errorf("snapshot %q format_version %d is not supported by this shim", snapshotID, formatVersion)
+	switch restoreMode {
+	case restoreModeFull:
+	case restoreModeFilesystem:
+	default:
+		return nil, fmt.Errorf("snapshot %q has invalid restore-mode %q", snapshotID, restoreMode)
 	}
 
 	// Load metadata.json to obtain the frozen global runsc flags to replay.
@@ -107,24 +115,45 @@ func getRestoreConfigFromAnnotation(annotations map[string]string) (*extension.R
 	if err != nil {
 		return nil, fmt.Errorf("snapshot %q metadata: %w", snapshotID, err)
 	}
-	// The annotation format-version must agree with the on-disk metadata; a
-	// mismatch means the injected annotations and the image disagree.
-	if md.FormatVersion != formatVersion {
-		return nil, fmt.Errorf("snapshot %q format_version mismatch: annotation=%d metadata=%d", snapshotID, formatVersion, md.FormatVersion)
+	if !supportedSnapshotFormatVersions[md.FormatVersion] {
+		return nil, fmt.Errorf("snapshot %q format_version %d is not supported by this shim", snapshotID, md.FormatVersion)
 	}
 	if md.RunscFlags["platform"] == "" {
 		return nil, fmt.Errorf("snapshot %q metadata is missing the platform runsc flag", snapshotID)
 	}
 
-	log.L.Infof("snapshot restore requested: snapshot_id=%s image_path=%s runsc_bin_path=%s format_version=%d",
-		snapshotID, imagePath, runscBinPath, formatVersion)
+	log.L.Infof("snapshot restore requested: snapshot_id=%s restore_mode=%s image_path=%s runsc_bin_path=%s format_version=%d",
+		snapshotID, restoreMode, imagePath, runscBinPath, md.FormatVersion)
 
 	return &extension.RestoreConfig{
 		ImagePath:    imagePath,
 		Background:   true,
 		RunscBinPath: runscBinPath,
 		Flags:        md.RunscFlags,
+
+		FilesystemOnly: restoreMode == restoreModeFilesystem,
 	}, nil
+}
+
+// fsRestoreConfigForCreate returns the FS restore config for a filesystem-only
+// create. Only the root sandbox imports the image; a subcontainer joins an
+// existing sandbox whose snapshot is already loaded, and would otherwise try to
+// import it a second time. Other modes keep the caller's config untouched.
+func fsRestoreConfigForCreate(spec *specs.Spec, restoreConfig *extension.RestoreConfig, current extension.FSRestoreConfig) extension.FSRestoreConfig {
+	if restoreConfig == nil || !restoreConfig.FilesystemOnly {
+		return current
+	}
+	if !specutils.IsRootContainer(spec) {
+		return extension.FSRestoreConfig{}
+	}
+	return extension.FSRestoreConfig{ImagePath: restoreConfig.ImagePath, Direct: true}
+}
+
+// shouldConvertStartToRestore reports whether Start must be turned into a full
+// restore. Filesystem-only snapshots recovered their state during Create, so
+// they take the ordinary start path.
+func shouldConvertStartToRestore(execID string, restoreConfig *extension.RestoreConfig) bool {
+	return execID == "" && restoreConfig != nil && !restoreConfig.FilesystemOnly
 }
 
 // applyRestoreConfigToCreateOptions replaces state-affecting node flags before

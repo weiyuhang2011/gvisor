@@ -46,6 +46,10 @@ type RestoreConfig struct {
 	Direct     bool
 	Background bool
 
+	// FilesystemOnly restores the filesystem during Create and keeps the
+	// ordinary Start path. The zero value preserves full restore behavior.
+	FilesystemOnly bool
+
 	// RunscBinPath is the versioned runsc binary that matches the checkpoint.
 	// It is carried through to the runtime so restore runs against the exact
 	// runsc version used at checkpoint time. Empty means use the default runsc.
