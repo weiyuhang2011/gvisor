@@ -480,6 +480,12 @@ func (s *runscService) State(ctx context.Context, r *task.StateRequest) (*task.S
 	case "paused":
 		status = tasktypes.Status_PAUSED
 	}
+	if initProc, ok := p.(*proc.Init); ok && initProc.Sandbox &&
+		(status == tasktypes.Status_PAUSING || status == tasktypes.Status_PAUSED) {
+		// Preserve paused Pod sandboxes during containerd recovery while runsc
+		// remains the source of truth for their actual state.
+		status = tasktypes.Status_RUNNING
+	}
 	sio := p.Stdio()
 	return &task.StateResponse{
 		ID:         p.ID(),
