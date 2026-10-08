@@ -6,6 +6,10 @@ import re
 import datetime
 import argparse
 
+# toml is vendored beside this file so install does not pull an image.
+_vendor = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if _vendor not in sys.path:
+    sys.path.insert(0, _vendor)
 import toml
 from toml.decoder import InlineTableDict
 
@@ -356,10 +360,23 @@ if __name__ == "__main__":
                         help="directory for centralized gVisor panic logs; when set, a "
                              "panic-log entry is injected into every runsc runtime config. "
                              "The host installer resolves this to the kubelet data disk.")
+    parser.add_argument('--config-dir', type=str, default="",
+                        help="stage config.toml and runtime toml files in this directory. "
+                             "Paths embedded in containerd config stay under /etc/containerd.")
     args = parser.parse_args()
 
+    if args.config_dir:
+        containerd_config = os.path.join(args.config_dir, "config.toml")
+        runtime_configs = {}
+        for cfg_path, cfg_content in runsc_runtime_configs.items():
+            staged = os.path.join(args.config_dir, os.path.basename(cfg_path))
+            runtime_configs[staged] = cfg_content
+    else:
+        containerd_config = args.containerd_config
+        runtime_configs = runsc_runtime_configs
+
     sandbox_changed = False
-    for cfg_path, cfg_content in runsc_runtime_configs.items():
+    for cfg_path, cfg_content in runtime_configs.items():
         rendered = render_runtime_config(cfg_content, args.kubelet_root_dir, args.panic_log_dir)
         success, changed = create_sandbox_runtime_toml(cfg_path, rendered)
         if not success:
@@ -368,18 +385,18 @@ if __name__ == "__main__":
         if changed:
             sandbox_changed = True
     
-    if not os.path.isfile(args.containerd_config):
-        print("No %s found, aborting" % (args.containerd_config))
+    if not os.path.isfile(containerd_config):
+        print("No %s found, aborting" % (containerd_config))
         sys.exit(1)
     
-    cfg, containerd_changed = load_and_modify_containerd_toml(args.containerd_config)
+    cfg, containerd_changed = load_and_modify_containerd_toml(containerd_config)
     if containerd_changed:
-        if not save_cfg(cfg, args.containerd_config):
+        if not save_cfg(cfg, containerd_config):
             print("Failed to save containerd config")
             sys.exit(1)
-        print("containerd config changes saved to %s" % (args.containerd_config))
+        print("containerd config changes saved to %s" % (containerd_config))
     else:
-        print("%s is latest, leave it unchanged" % (args.containerd_config))
+        print("%s is latest, leave it unchanged" % (containerd_config))
     
     # Only containerd config changes require a restart.
     # sandbox-runtime-gvisor.toml is read by the shim at container creation time,

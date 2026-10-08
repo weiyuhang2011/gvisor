@@ -1,9 +1,0 @@
-
-FROM mirrors.tencent.com/tlinux/tlinux3.2-minimal:v20240823
-WORKDIR /
-COPY hack/gvisor_config_containerd.py /
-RUN yum install -y python3 && \
-    pip3 install --no-cache-dir toml && \
-    yum clean all && \
-    rm -rf /var/cache/yum /tmp/* /root/.cache
-ENTRYPOINT ["/gvisor_config_containerd.py"]

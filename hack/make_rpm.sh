@@ -2,20 +2,9 @@
 
 set -ex
 
-# Parse arguments.
-NO_DOCKER=false
-for arg in "$@"; do
-  case "$arg" in
-    --no-docker)
-      NO_DOCKER=true
-      ;;
-  esac
-done
-
 VERSION=$(git describe --dirty --always --tags --abbrev=12 | sed 's/-/./g')
 BASEDIR=$(dirname "$0")
 BUILDPATH=${BASEDIR}/build
-INSTALLER_IMAGE="mirrors.tencent.com/gvisor/gvisor-installer:${VERSION}"
 
 # Print an error message and die with the passed error code.
 die() {
@@ -45,8 +34,8 @@ rm -f ${BUILDPATH}/gvisor-bin/runsc-metric-server ${BUILDPATH}/gvisor-bin/checkp
 
 # Copy configure script
 cp ${BASEDIR}/gvisor_config_containerd.sh ${BUILDPATH}/
-sed -i "s|INSTALLER_IMAGE|${INSTALLER_IMAGE}|" ${BUILDPATH}/gvisor_config_containerd.sh
 cp ${BASEDIR}/gvisor_config_containerd.py ${BUILDPATH}/
+cp -a ${BASEDIR}/vendor ${BUILDPATH}/vendor
 cp ${BASEDIR}/seccheck-falco.json ${BUILDPATH}/
 
 # Build RPM.
@@ -57,9 +46,3 @@ cp ${BASEDIR}/gvisor.spec ${temp_dir_name}/SPECS/
 tar -zcf ${temp_dir_name}/SOURCES/gvisor.tar.gz -C${BUILDPATH} .
 rpmbuild --define "_topdir ${temp_dir_name}" --define "version ${VERSION}" -ba ${temp_dir_name}/SPECS/gvisor.spec
 cp ${temp_dir_name}/RPMS/x86_64/* .
-
-# Docker build.
-if [[ "${NO_DOCKER}" != "true" ]]; then
-  docker build --network=host -t "${INSTALLER_IMAGE}" -f ${BASEDIR}/Dockerfile.installer .
-  docker push ${INSTALLER_IMAGE}
-fi

@@ -21,28 +21,6 @@ mktemp_or_die() {
     die 1 "Unable to make temporary file."
 }
 
-# Pull image with retry and exponential backoff.
-pull_image() {
-    local image=$1
-    local max_retries=3
-    local wait=5
-
-    local attempt
-    for attempt in $(seq 1 "${max_retries}"); do
-        echo "Pulling image ${image} (attempt ${attempt}/${max_retries})..."
-        if ctr -n k8s.io images pull "${image}"; then
-            echo "Successfully pulled ${image}."
-            return 0
-        fi
-        if [ "${attempt}" -lt "${max_retries}" ]; then
-            echo "Pull failed, retrying in ${wait}s..." >&2
-            sleep "${wait}"
-            wait=$((wait * 2))
-        fi
-    done
-    die 1 "Failed to pull image ${image} after ${max_retries} attempts."
-}
-
 # Extract the kubelet --root-dir value from a stream of shell-like text.
 # Reads stdin (already comment-stripped, space-separated), prints the last
 # match (later drop-ins / overrides win) or nothing.
@@ -110,29 +88,8 @@ for runtime_cfg in sandbox-runtime-gvisor.toml sandbox-runtime-gvisor-gpu.toml; 
         cp "/etc/containerd/${runtime_cfg}" "${temp_dir_name}/"
     fi
 done
-pull_image INSTALLER_IMAGE
 
-# Clean up any stale gvisor-installer containers from previous runs.
-cleanup_stale_containers() {
-    local stale
-    stale=$(ctr -n k8s.io c ls -q 2>/dev/null | grep '^gvisor-installer' || true)
-    if [ -z "${stale}" ]; then
-        return 0
-    fi
-    echo "Cleaning up stale gvisor-installer containers..."
-    for c in ${stale}; do
-        echo "  Removing ${c}..."
-        ctr -n k8s.io t kill "${c}" --signal SIGKILL 2>/dev/null || true
-        ctr -n k8s.io t delete "${c}" --force 2>/dev/null || true
-        ctr -n k8s.io c rm "${c}" 2>/dev/null || true
-    done
-}
-cleanup_stale_containers
-
-installer_name="gvisor-installer-$(date +%s)-$$"
-
-# Detect the kubelet root dir on the host (the installer container cannot see
-# the host's systemd/kubelet) and pass it to the in-container Python script.
+# Detect the kubelet root dir and pass it to the config script.
 kubelet_root_dir=$(detect_kubelet_root_dir)
 kubelet_args=()
 if [ -n "${kubelet_root_dir}" ]; then
@@ -155,19 +112,17 @@ panic_log_dir="${mount_point%/}/gvisor/logs/panics"
 echo "gVisor panic logs will be stored under: ${panic_log_dir}"
 panic_args=(--panic-log-dir "${panic_log_dir}")
 
-# Run the installer container.
-# Exit codes: 0 = success, non-zero = error.
-# The Python script prints "RESTART_NEEDED" to stdout when config is modified.
-ctr -n k8s.io run \
-  --rm \
-  --mount \
-  type=bind,src="${temp_dir_name}",dst=/etc/containerd,options=rbind:rw \
-  INSTALLER_IMAGE \
-  "${installer_name}" \
-  python3 /gvisor_config_containerd.py "${kubelet_args[@]}" "${panic_args[@]}" "$@" \
+script_dir=$(cd "$(dirname "$0")" && pwd)
+if ! command -v python3 >/dev/null 2>&1; then
+    die 1 "python3 is required to configure containerd."
+fi
+python3 "${script_dir}/gvisor_config_containerd.py" \
+  --config-dir "${temp_dir_name}" \
+  "${kubelet_args[@]}" "${panic_args[@]}" "$@" \
   || die 1 "gvisor config installer failed."
 
-# Always apply config files (idempotent when unchanged).
-mv "${temp_dir_name}/config.toml" /etc/containerd/
+# Runtime files first. config.toml's ConfigPath points at them, so they
+# must already be in place when that file is replaced.
 mv "${temp_dir_name}/sandbox-runtime-gvisor.toml" /etc/containerd/
 mv "${temp_dir_name}/sandbox-runtime-gvisor-gpu.toml" /etc/containerd/
+mv "${temp_dir_name}/config.toml" /etc/containerd/

@@ -45,18 +45,21 @@ install -m 0755 -t $RPM_BUILD_ROOT/%{_bindir} runsc containerd-shim-runsc-v1
 install -d $RPM_BUILD_ROOT/%{_bindir}/gvisor-bin
 install -m 0755 -t $RPM_BUILD_ROOT/%{_bindir}/gvisor-bin gvisor-bin/*
 install -m 0755 -t $RPM_BUILD_ROOT/%{_libexecdir}/gvisor gvisor_config_containerd.sh
+install -m 0644 -t $RPM_BUILD_ROOT/%{_libexecdir}/gvisor gvisor_config_containerd.py
+cp -a vendor $RPM_BUILD_ROOT/%{_libexecdir}/gvisor/vendor
 install -m 0644 seccheck-falco.json $RPM_BUILD_ROOT/etc/containerd/seccheck.json
 
 %clean
 rm -rf $RPM_BUILD_ROOT
 
 %post
-# Configure containerd to use gVisor sandbox-runtime
-if [ -x %{_libexecdir}/gvisor/gvisor_config_containerd.sh ]; then
-    %{_libexecdir}/gvisor/gvisor_config_containerd.sh || true
-else
-    echo "Warning: gvisor_config_containerd.sh not found or not executable."
+# Configure containerd to use gVisor sandbox-runtime.
+# Scriptlet failure must fail the rpm transaction.
+if [ ! -x %{_libexecdir}/gvisor/gvisor_config_containerd.sh ]; then
+    echo "FATAL: gvisor_config_containerd.sh not found or not executable." >&2
+    exit 1
 fi
+%{_libexecdir}/gvisor/gvisor_config_containerd.sh
 
 %preun
 # No preun actions needed
@@ -69,4 +72,6 @@ fi
 %{_bindir}/containerd-shim-runsc-v1
 %{_bindir}/gvisor-bin/
 %{_libexecdir}/gvisor/gvisor_config_containerd.sh
+%{_libexecdir}/gvisor/gvisor_config_containerd.py
+%{_libexecdir}/gvisor/vendor/
 /etc/containerd/seccheck.json
