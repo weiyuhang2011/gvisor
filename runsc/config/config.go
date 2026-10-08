@@ -1776,9 +1776,9 @@ func (p SidecarReleasePolicy) Applies() bool {
 	return p == SidecarReleaseAlways || (p == SidecarReleaseIfReleaseBuild && IsReleaseVersion(version.Version()))
 }
 
-// releaseVersionRE matches the version strings of production release builds:
-// a `release-` or `g<lowercase>-` prefix, then the release date.
-var releaseVersionRE = regexp.MustCompile(`^(?:release|g[a-z]*)-\d{8}(?:\.\d+)?$`)
+// releaseVersionRE matches a published release tag, or a git-describe stamp
+// of one (`-<n>-g<abbrev>`). Internal RPMs use the describe form.
+var releaseVersionRE = regexp.MustCompile(`^(?:release|g[a-z]*)-\d{8}(?:\.\d+)?(?:-\d+-g[0-9a-f]+)?$`)
 
 // IsReleaseVersion returns whether ver is a tagged-release version string.
 func IsReleaseVersion(ver string) bool {
