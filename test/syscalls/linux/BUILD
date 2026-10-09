@@ -1652,6 +1652,31 @@ cc_binary(
 )
 
 cc_binary(
+    name = "landlock_v3_extra_test",
+    testonly = 1,
+    srcs = ["landlock_v3_extra.cc"],
+    data = [":exec_etxtbsy_workload"],
+    linkopts = [
+        "-lrt",
+    ],
+    linkstatic = 1,
+    malloc = "//test/util:errno_safe_allocator",
+    deps = select_gtest() + [
+        ":landlock_util",
+        "//test/util:capability_util",
+        "//test/util:cleanup",
+        "//test/util:fs_util",
+        "//test/util:logging",
+        "//test/util:multiprocess_util",
+        "//test/util:posix_error",
+        "//test/util:save_util",
+        "//test/util:temp_path",
+        "//test/util:test_main",
+        "//test/util:test_util",
+    ],
+)
+
+cc_binary(
     name = "landlock_v4_test",
     testonly = 1,
     srcs = ["landlock_v4.cc"],

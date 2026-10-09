@@ -272,6 +272,20 @@ inline int LandlockAbiVersion() {
   return landlock_create_ruleset(nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
 }
 
+// gVisor must support the ABI version that a test needs; missing support is a
+// failure, not a skipped test. Native kernels may lack Landlock or implement
+// an older ABI, so the test is skipped there instead.
+#define ASSERT_LANDLOCK_ABI_SUPPORTED(min_version)                  \
+  do {                                                              \
+    const int version = ::gvisor::testing::LandlockAbiVersion();    \
+    if (::gvisor::testing::IsRunningOnGvisor()) {                   \
+      ASSERT_GE(version, (min_version))                             \
+          << "gVisor must support Landlock ABI v" << (min_version); \
+    } else {                                                        \
+      SKIP_IF(version < (min_version));                             \
+    }                                                               \
+  } while (0)
+
 inline bool LandlockErratumFixed(int number) {
   int errata =
       landlock_create_ruleset(nullptr, 0, LANDLOCK_CREATE_RULESET_ERRATA);

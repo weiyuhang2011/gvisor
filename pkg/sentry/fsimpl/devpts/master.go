@@ -286,8 +286,23 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		opts := vfs.OpenOptions{
 			Flags: flags & ^uint32(linux.O_CLOEXEC),
 		}
+
+		// Linux reserves the descriptor with get_unused_fd_flags() before
+		// opening the peer and its security_file_open() check, so the FD limit
+		// (EMFILE) is reported before a Landlock denial (EACCES), and a denied
+		// open leaves no descriptor behind. Keep unrestricted opens unchanged.
+		dom := t.LandlockDomain()
+		var reservation *kernel.FDReservation
+		if dom != nil && dom.NumLayers() != 0 {
+			reservation, err = t.FDTable().ReserveFD(t, 0)
+			if err != nil {
+				return 0, err
+			}
+			defer reservation.Release(t)
+		}
+
 		var replica *vfs.FileDescription
-		if dom := t.LandlockDomain(); dom == nil {
+		if dom == nil {
 			replica, err = mfd.t.OpenTTY(t, ptsMnt, replicaD.Dentry(), opts)
 		} else if flags&linux.O_PATH != 0 {
 			// A task restricted by Landlock gets an ordinary O_PATH file for
@@ -312,6 +327,12 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 			return 0, err
 		}
 		defer replica.DecRef(t)
+		if reservation != nil {
+			fd := reservation.Install(t, replica, kernel.FDFlags{
+				CloseOnExec: flags&linux.O_CLOEXEC != 0,
+			})
+			return uintptr(fd), nil
+		}
 		fd, err := t.NewFDFrom(0, replica, kernel.FDFlags{
 			CloseOnExec: flags&linux.O_CLOEXEC != 0,
 		})
