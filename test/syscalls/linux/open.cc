@@ -618,7 +618,7 @@ TEST_F(OpenTest, ReopenDeletedFileWithReusedName) {
   SKIP_IF(IsRunningOnGvisor() && !IsRunningOnRunsc());
   // The test FUSE server opens files by path, so it can't reopen unlinked
   // files.
-  SKIP_IF(getenv("GVISOR_FUSE_TEST"));
+  SKIP_IF(absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE");
 
   const std::string path = NewTempAbsPath();
   // Creating the file read-only leaves the sandbox with only a read-only host

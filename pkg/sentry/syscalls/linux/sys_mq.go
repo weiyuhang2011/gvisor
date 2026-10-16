@@ -19,6 +19,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // MqOpen implements mq_open(2).
@@ -52,6 +53,17 @@ func MqOpen(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 
 	opts := openOpts(name, rOnly, wOnly, readWrite, create, exclusive, block)
 
+	// Linux reserves the FD before lookup and security_file_open(). Keep
+	// unrestricted opens unchanged, but order EMFILE before Landlock errors.
+	var reservation *kernel.FDReservation
+	if dom := vfs.LandlockDomainOf(t.Credentials()); dom != nil && dom.NumLayers() != 0 {
+		reservation, err = t.FDTable().ReserveFD(t, 0)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer reservation.Release(t)
+	}
+
 	r := t.IPCNamespace().PosixQueues()
 	queue, err := r.FindOrCreate(t, opts, linux.FileMode(mode), attrPtr)
 	if err != nil {
@@ -59,6 +71,12 @@ func MqOpen(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	}
 	defer queue.DecRef(t)
 
+	if reservation != nil {
+		fd := reservation.Install(t, queue, kernel.FDFlags{
+			CloseOnExec: flag&linux.O_CLOEXEC != 0,
+		})
+		return uintptr(fd), nil, nil
+	}
 	fd, err := t.NewFDFrom(0, queue, kernel.FDFlags{
 		CloseOnExec: flag&linux.O_CLOEXEC != 0,
 	})

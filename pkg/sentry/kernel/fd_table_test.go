@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -240,6 +241,165 @@ func TestFDTableRemoveDoesNotGrow(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestFDReservationInvisible(t *testing.T) {
+	runTest(t, func(ctx context.Context, table *FDTable, file *vfs.FileDescription, _ *limits.LimitSet) {
+		r, err := table.ReserveFD(ctx, 0)
+		if err != nil {
+			t.Fatalf("ReserveFD: %v", err)
+		}
+		defer r.Release(ctx)
+		if got, _ := table.Get(r.fd); got != nil {
+			got.DecRef(ctx)
+			t.Fatal("reservation exposed a file")
+		}
+		if table.Exists(r.fd) || len(table.GetFDs(ctx)) != 0 {
+			t.Fatal("reservation exposed through descriptor enumeration")
+		}
+		clone := table.Fork(ctx, MaxFdLimit)
+		if fd, err := clone.NewFD(ctx, 0, file, FDFlags{}); err != nil || fd != r.fd {
+			t.Fatalf("reservation inherited by fork: fd=%d, err=%v", fd, err)
+		}
+		clone.DecRef(ctx)
+		if displaced, err := table.NewFDAt(ctx, r.fd, file, FDFlags{}); !linuxerr.Equals(linuxerr.EBUSY, err) || displaced != nil {
+			t.Fatalf("NewFDAt on reservation: displaced=%v, err=%v", displaced, err)
+		}
+		if got := table.Remove(ctx, r.fd); got != nil {
+			got.DecRef(ctx)
+			t.Fatal("close removed reservation")
+		}
+		table.SetFlagsForRange(ctx, r.fd, r.fd, FDFlags{CloseOnExec: true})
+		fd, err := table.NewFD(ctx, 0, file, FDFlags{})
+		if err != nil || fd == r.fd {
+			t.Fatalf("NewFD reused reservation: fd=%d, err=%v", fd, err)
+		}
+		removedFD, removed := table.RemoveNextInRange(ctx, 0, MaxFdLimit)
+		if removedFD != fd || removed == nil {
+			t.Fatalf("close_range failed to skip reservation: fd=%d, file=%v", removedFD, removed)
+		}
+		removed.DecRef(ctx)
+		if got := r.Install(ctx, file, FDFlags{}); got != r.fd {
+			t.Fatalf("Install: got %d, want %d", got, r.fd)
+		}
+		r.Release(ctx)
+		installed, flags := table.Get(r.fd)
+		if installed != file || !flags.CloseOnExec {
+			t.Fatalf("installed file=%v, flags=%v", installed, flags)
+		}
+		installed.DecRef(ctx)
+		table.Remove(ctx, r.fd).DecRef(ctx)
+	})
+}
+
+// Flags set on a reserved FD by SetFlagsForRange survive close, are merged
+// with the installer's flags, and are discarded when the reservation is
+// released, matching Linux's close_on_exec bitmap semantics.
+func TestFDReservationFlags(t *testing.T) {
+	runTest(t, func(ctx context.Context, table *FDTable, file *vfs.FileDescription, _ *limits.LimitSet) {
+		r, err := table.ReserveFD(ctx, 0)
+		if err != nil {
+			t.Fatalf("ReserveFD: %v", err)
+		}
+		if err := table.SetFlags(ctx, r.fd, FDFlags{CloseOnExec: true}); !linuxerr.Equals(linuxerr.EBADF, err) {
+			t.Fatalf("SetFlags on reservation: got %v, want EBADF", err)
+		}
+		table.SetFlagsForRange(ctx, r.fd, r.fd, FDFlags{CloseOnExec: true})
+		// close() on a reserved FD does not clear its flags.
+		if got := table.Remove(ctx, r.fd); got != nil {
+			got.DecRef(ctx)
+			t.Fatal("close removed reservation")
+		}
+		if got := r.Install(ctx, file, FDFlags{}); got != r.fd {
+			t.Fatalf("Install: got %d, want %d", got, r.fd)
+		}
+		installed, flags := table.Get(r.fd)
+		if installed != file || !flags.CloseOnExec {
+			t.Fatalf("installed file=%v, flags=%v, want CloseOnExec", installed, flags)
+		}
+		installed.DecRef(ctx)
+		table.Remove(ctx, r.fd).DecRef(ctx)
+
+		// A released reservation does not leak flags to the next allocation.
+		r2, err := table.ReserveFD(ctx, 0)
+		if err != nil {
+			t.Fatalf("ReserveFD: %v", err)
+		}
+		table.SetFlagsForRange(ctx, r2.fd, r2.fd, FDFlags{CloseOnExec: true})
+		r2.Release(ctx)
+		fd, err := table.NewFD(ctx, 0, file, FDFlags{})
+		if err != nil || fd != r2.fd {
+			t.Fatalf("released slot not reused: fd=%d, err=%v", fd, err)
+		}
+		reused, flags := table.Get(fd)
+		if reused != file || flags.CloseOnExec {
+			t.Fatalf("reused file=%v, flags=%v, want no CloseOnExec", reused, flags)
+		}
+		reused.DecRef(ctx)
+		table.Remove(ctx, fd).DecRef(ctx)
+	})
+}
+
+func TestFDReservationRelease(t *testing.T) {
+	runTest(t, func(ctx context.Context, table *FDTable, file *vfs.FileDescription, limitSet *limits.LimitSet) {
+		limitSet.Set(limits.NumberOfFiles, limits.Limit{Cur: 1, Max: 1}, true)
+		r, err := table.ReserveFD(ctx, 0)
+		if err != nil {
+			t.Fatalf("ReserveFD: %v", err)
+		}
+		defer r.Release(ctx)
+		if _, err := table.NewFD(ctx, 0, file, FDFlags{}); !linuxerr.Equals(linuxerr.EMFILE, err) {
+			t.Fatalf("NewFD at reserved limit: got %v, want EMFILE", err)
+		}
+		if _, err := table.ReserveFD(ctx, 0); !linuxerr.Equals(linuxerr.EMFILE, err) {
+			t.Fatalf("ReserveFD at reserved limit: got %v, want EMFILE", err)
+		}
+		r.Release(ctx)
+		r.Release(ctx)
+		fd, err := table.NewFD(ctx, 0, file, FDFlags{})
+		if err != nil || fd != 0 {
+			t.Fatalf("released slot not reusable: fd=%d, err=%v", fd, err)
+		}
+		table.Remove(ctx, fd).DecRef(ctx)
+	})
+}
+
+func TestFDReservationConcurrent(t *testing.T) {
+	runTest(t, func(ctx context.Context, table *FDTable, file *vfs.FileDescription, _ *limits.LimitSet) {
+		const count = 32
+		reservations := make(chan *FDReservation, count)
+		var wg sync.WaitGroup
+		for i := 0; i < count; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r, err := table.ReserveFD(ctx, 0)
+				if err != nil {
+					t.Errorf("ReserveFD: %v", err)
+					return
+				}
+				reservations <- r
+			}()
+		}
+		wg.Wait()
+		close(reservations)
+		seen := make(map[int32]bool)
+		for r := range reservations {
+			if seen[r.fd] {
+				t.Errorf("duplicate reservation: %d", r.fd)
+			}
+			seen[r.fd] = true
+			r.Release(ctx)
+		}
+		if len(seen) != count {
+			t.Errorf("reserved %d FDs, want %d", len(seen), count)
+		}
+		fd, err := table.NewFD(ctx, 0, file, FDFlags{})
+		if err != nil || fd != 0 {
+			t.Fatalf("concurrent reservations leaked: fd=%d, err=%v", fd, err)
+		}
+		table.Remove(ctx, fd).DecRef(ctx)
+	})
 }
 
 func TestDescriptorFlags(t *testing.T) {

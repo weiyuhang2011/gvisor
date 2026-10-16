@@ -87,8 +87,10 @@ func (f *FDTable) CurrentMaxFDs() int {
 }
 
 // set sets the file description referred to by fd to file. If file is non-nil,
-// f takes a reference on it. If file is nil, the file entry at fd is cleared.
-// Clearing an entry does not allocate table storage.
+// f takes a reference on it. If file is nil and flags are zero, the file entry
+// at fd is cleared; clearing an entry does not allocate table storage. A nil
+// file with non-zero flags records the flags of a reserved FD (cf. Linux's
+// close_on_exec bitmap, which is independent of whether a file is installed).
 // The previous file is returned with the table's reference transferred to the
 // caller, which must release it after unlocking f.mu.
 //
@@ -110,7 +112,7 @@ func (f *FDTable) swap(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.
 	bucketN := fd >> fdsPerBucketShift
 	// Grow the table as required.
 	if length := len(*slicePtr); int(bucketN) >= length {
-		if file == nil {
+		if file == nil && flags == (FDFlags{}) {
 			return nil
 		}
 		newLen := int(bucketN) + 1
@@ -130,7 +132,7 @@ func (f *FDTable) swap(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.
 
 	bucket := slice[bucketN].Load()
 	if bucket == nil {
-		if file == nil {
+		if file == nil && flags == (FDFlags{}) {
 			return nil
 		}
 		bucket = &descriptorBucket{}
@@ -138,7 +140,7 @@ func (f *FDTable) swap(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.
 	}
 
 	var desc *descriptor
-	if file != nil {
+	if file != nil || flags != (FDFlags{}) {
 		desc = &descriptor{
 			file:  file,
 			flags: flags,

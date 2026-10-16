@@ -318,6 +318,57 @@ func (f *FDTable) NewFD(ctx context.Context, minFD int32, file *vfs.FileDescript
 	return fileSlice[0], nil
 }
 
+// FDReservation holds an allocated FD without exposing a file description.
+// It must be installed or released before the reserving syscall returns, and
+// its methods must not be called concurrently.
+type FDReservation struct {
+	table *FDTable
+	fd    int32
+}
+
+// ReserveFD reserves the lowest available FD greater than or equal to minFD.
+// Get, descriptor iteration and Fork do not expose the reservation.
+func (f *FDTable) ReserveFD(ctx context.Context, minFD int32) (*FDReservation, error) {
+	fd, err := f.NewFD(ctx, minFD, nil, FDFlags{})
+	if err != nil {
+		return nil, err
+	}
+	f.IncRef()
+	return &FDReservation{table: f, fd: fd}, nil
+}
+
+// Install makes file visible at the reserved FD and takes a reference on it.
+//
+// Preconditions: The reservation is active and file is non-nil.
+func (r *FDReservation) Install(ctx context.Context, file *vfs.FileDescription, flags FDFlags) int32 {
+	f := r.table
+	f.mu.Lock()
+	// Like Linux's fd_install(), retain flags set on the reserved FD (e.g. by
+	// close_range(CLOSE_RANGE_CLOEXEC)) in addition to the installer's flags.
+	_, reservedFlags, _ := f.get(r.fd)
+	flags.CloseOnExec = flags.CloseOnExec || reservedFlags.CloseOnExec
+	if df := f.set(r.fd, file, flags); df != nil {
+		panic("reserved FD already installed")
+	}
+	f.mu.Unlock()
+	r.table = nil
+	f.DecRef(ctx)
+	return r.fd
+}
+
+// Release frees an uninstalled reservation. It is safe to call after Install
+// or a previous Release.
+func (r *FDReservation) Release(ctx context.Context) {
+	if f := r.table; f != nil {
+		f.mu.Lock()
+		f.set(r.fd, nil, FDFlags{})
+		f.fdBitmap.Remove(uint32(r.fd))
+		f.mu.Unlock()
+		r.table = nil
+		f.DecRef(ctx)
+	}
+}
+
 // NewFDAt sets the file reference for the given FD. If there is an existing
 // file description for that FD, it is returned.
 //
@@ -340,8 +391,15 @@ func (f *FDTable) NewFDAt(ctx context.Context, fd int32, file *vfs.FileDescripti
 		}
 	}
 
-	// Install the entry.
+	// Install the entry. Like Linux's do_dup2(), do not overwrite an FD
+	// allocated by a concurrent open that has not installed its file yet.
 	f.mu.Lock()
+	if next, err := f.fdBitmap.FirstOne(uint32(fd)); err == nil && next == uint32(fd) {
+		if current, _, _ := f.get(fd); current == nil {
+			f.mu.Unlock()
+			return nil, unix.EBUSY
+		}
+	}
 	df := f.set(fd, file, flags)
 	// Add fd to fdBitmap.
 	if df == nil {
@@ -391,6 +449,8 @@ func (f *FDTable) SetFlagsForRange(ctx context.Context, startFd int32, endFd int
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	// Like Linux's __range_cloexec(), reserved (allocated but not yet
+	// installed) FDs in the range are marked as well.
 	for fd, err := f.fdBitmap.FirstOne(uint32(startFd)); err == nil && fd <= uint32(endFd); fd, err = f.fdBitmap.FirstOne(fd + 1) {
 		fdI32 := int32(fd)
 		file, _, _ := f.get(fdI32)
@@ -476,9 +536,14 @@ func (f *FDTable) Remove(ctx context.Context, fd int32) *vfs.FileDescription {
 	}
 
 	f.mu.Lock()
+	_, flags, _ := f.get(fd)
 	df := f.set(fd, nil, FDFlags{}) // Zap entry.
 	if df != nil {
 		f.fdBitmap.Remove(uint32(fd))
+	} else {
+		// No file was installed: like Linux's close_fd(), closing a
+		// reserved FD does not clear its close_on_exec flag.
+		f.set(fd, nil, flags)
 	}
 	f.mu.Unlock()
 
@@ -524,6 +589,12 @@ func (f *FDTable) RemoveNextInRange(ctx context.Context, startFd int32, endFd in
 
 	f.mu.Lock()
 	fdUint, err := f.fdBitmap.FirstOne(uint32(startFd))
+	for err == nil && fdUint <= uint32(endFd) {
+		if file, _, _ := f.get(int32(fdUint)); file != nil {
+			break
+		}
+		fdUint, err = f.fdBitmap.FirstOne(fdUint + 1)
+	}
 	fd := int32(fdUint)
 	if err != nil || fd > endFd {
 		f.mu.Unlock()
