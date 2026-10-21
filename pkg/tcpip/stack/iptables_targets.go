@@ -281,6 +281,13 @@ func (rt *RedirectTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, address
 	case Prerouting:
 		// addressEP is expected to be set for the prerouting hook.
 		address = addressEP.MainAddress().Addr()
+		// Like Linux, drop the packet when the incoming interface has no
+		// usable address to redirect it to. MainAddress returns an empty
+		// prefix then, whose invalid address DNAT cannot write into the
+		// packet. The zero netip.Addr is not unspecified, so check both.
+		if !address.IsValid() || address.IsUnspecified() {
+			return RuleDrop, 0
+		}
 	case Input, Forward, Postrouting:
 		log.BugTracebackOnce(fmt.Errorf("%s not supported for REDIRECT", hook))
 		return RuleDrop, 0

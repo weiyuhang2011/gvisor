@@ -40,6 +40,8 @@ var (
 	nattedAddr = testutil.MustParse6("a::1")
 	srcAddr    = testutil.MustParse6("b::2")
 	dstAddr    = testutil.MustParse6("c::3")
+	v4SrcAddr  = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	v4DstAddr  = netip.AddrFrom4([4]byte{198, 51, 100, 2})
 )
 
 func TestFilterAddress(t *testing.T) {
@@ -124,6 +126,46 @@ func v6PacketBufferWithSrcAddr(srcAddr netip.Addr) *PacketBuffer {
 
 func v6PacketBuffer() *PacketBuffer {
 	return v6PacketBufferWithSrcAddr(srcAddr)
+}
+
+func v4PacketBuffer() *PacketBuffer {
+	pkt := NewPacketBuffer(PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
+	})
+	udp := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
+	udp.SetSourcePort(srcPort)
+	udp.SetDestinationPort(dstPort)
+	udp.SetLength(uint16(len(udp)))
+	udp.SetChecksum(0)
+	udp.SetChecksum(^udp.CalculateChecksum(header.PseudoHeaderChecksum(
+		header.UDPProtocolNumber,
+		v4SrcAddr,
+		v4DstAddr,
+		uint16(len(udp)),
+	)))
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	ip := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(header.IPv4MinimumSize + len(udp)),
+		Protocol:    uint8(header.UDPProtocolNumber),
+		TTL:         64,
+		SrcAddr:     v4SrcAddr,
+		DstAddr:     v4DstAddr,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	return pkt
+}
+
+// addressableEndpointWithMainAddress returns mainAddress from MainAddress. Its
+// other methods panic.
+type addressableEndpointWithMainAddress struct {
+	AddressableEndpoint
+	mainAddress netip.Prefix
+}
+
+func (ep addressableEndpointWithMainAddress) MainAddress() netip.Prefix {
+	return ep.mainAddress
 }
 
 func TestDefaultMangleTableHasLinuxHooks(t *testing.T) {
@@ -544,6 +586,63 @@ func natTableWithRule(hook Hook, target Target) Table {
 		table.Rules = append(table.Rules, Rule{Target: &AcceptTarget{}})
 	}
 	return table
+}
+
+// TestRedirectWithoutIncomingAddressDropsPacket tests that REDIRECT in
+// PREROUTING drops a packet when the incoming interface has no usable address,
+// as Linux's REDIRECT target does.
+func TestRedirectWithoutIncomingAddressDropsPacket(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		networkProtocol tcpip.NetworkProtocolNumber
+		packet          func() *PacketBuffer
+		unspecified     netip.Addr
+		local           netip.Addr
+	}{
+		{
+			name:            "IPv4",
+			networkProtocol: header.IPv4ProtocolNumber,
+			packet:          v4PacketBuffer,
+			unspecified:     header.IPv4Any,
+			local:           v4DstAddr,
+		},
+		{
+			name:            "IPv6",
+			networkProtocol: header.IPv6ProtocolNumber,
+			packet:          v6PacketBuffer,
+			unspecified:     header.IPv6Any,
+			local:           dstAddr,
+		},
+	} {
+		// Each endpoint stands for an incoming interface. The last one has a
+		// usable address and shows that only a missing address makes the
+		// target drop the packet.
+		for _, iface := range []struct {
+			name     string
+			endpoint AddressableEndpoint
+			want     bool
+		}{
+			{name: "no address", endpoint: addressableEndpointWithMainAddress{}},
+			{name: "unspecified address", endpoint: addressableEndpointWithMainAddress{
+				mainAddress: netip.PrefixFrom(test.unspecified, 0),
+			}},
+			{name: "address", endpoint: addressableEndpointWithMainAddress{
+				mainAddress: netip.PrefixFrom(test.local, 0),
+			}, want: true},
+		} {
+			t.Run(test.name+"/"+iface.name, func(t *testing.T) {
+				iptables := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0 /* seed */)))
+				ipv6 := test.networkProtocol == header.IPv6ProtocolNumber
+				iptables.ReplaceTable(NATID, natTableWithRule(Prerouting, &RedirectTarget{NetworkProtocol: test.networkProtocol, Port: 8080}), ipv6)
+
+				pkt := test.packet()
+				defer pkt.DecRef()
+				if got := iptables.CheckPrerouting(pkt, iface.endpoint, "eth0"); got != iface.want {
+					t.Fatalf("CheckPrerouting(REDIRECT packet) = %t, want %t", got, iface.want)
+				}
+			})
+		}
+	}
 }
 
 func TestNATConflict(t *testing.T) {
