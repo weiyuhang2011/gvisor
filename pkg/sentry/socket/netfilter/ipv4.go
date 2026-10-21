@@ -92,6 +92,9 @@ func getEntries4(table stack.Table, tablename linux.TableName) (linux.KernelIPTG
 		if rule.Filter.OutputInterfaceInvert {
 			entry.Entry.IP.InverseFlags |= linux.IPT_INV_VIA_OUT
 		}
+		if rule.Filter.InputInterfaceInvert {
+			entry.Entry.IP.InverseFlags |= linux.IPT_INV_VIA_IN
+		}
 
 		for _, matcher := range rule.Matchers {
 			// Serialize the matcher and add it to the

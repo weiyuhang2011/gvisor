@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/marshal"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -125,6 +126,62 @@ func TestCheckLoopsAndChainsDirectLoop(t *testing.T) {
 	}
 	if err := checkLoopsAndChains(table, false); err != syserr.ErrInvalidArgument {
 		t.Fatalf("checkLoopsAndChains expected %v for direct jump loop, got %v", syserr.ErrInvalidArgument, err)
+	}
+}
+
+func TestInputInterfaceInvertPreservedByGetEntriesRoundTrip(t *testing.T) {
+	tests := []struct {
+		name            string
+		filter          stack.IPHeaderFilter
+		networkProtocol tcpip.NetworkProtocolNumber
+		ipv6            bool
+	}{
+		{
+			name:            "IPv4",
+			filter:          emptyIPv4Filter,
+			networkProtocol: header.IPv4ProtocolNumber,
+		},
+		{
+			name:            "IPv6",
+			filter:          emptyIPv6Filter,
+			networkProtocol: header.IPv6ProtocolNumber,
+			ipv6:            true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			filter := test.filter
+			filter.InputInterface = "eth0"
+			filter.InputInterfaceMask = "\xff\xff\xff\xff"
+			filter.InputInterfaceInvert = true
+			rules := []stack.Rule{{
+				Filter: filter,
+				Target: &acceptTarget{AcceptTarget: stack.AcceptTarget{
+					NetworkProtocol: test.networkProtocol,
+				}},
+			}}
+			replace := linux.IPTReplace{NumEntries: uint32(len(rules))}
+			copy(replace.Name[:], filterTable)
+			var roundTripped stack.Table
+			var err *syserr.Error
+			if test.ipv6 {
+				_, _, err = modifyEntries6(nil /* mapper */, nil /* stk */, marshalEntries6(rules), &replace, &roundTripped)
+			} else {
+				_, _, err = modifyEntries4(nil /* mapper */, nil /* stk */, marshalEntries4(rules), &replace, &roundTripped)
+			}
+			if err != nil {
+				t.Fatalf("modifyEntries failed: %v", err)
+			}
+			if got := roundTripped.Rules[0].Filter.InputInterfaceInvert; !got {
+				t.Fatal("InputInterfaceInvert was lost while reading and rewriting the iptables table")
+			}
+			if got := roundTripped.Rules[0].Filter.InputInterface; got != filter.InputInterface {
+				t.Fatalf("InputInterface = %q, want %q", got, filter.InputInterface)
+			}
+			if got := roundTripped.Rules[0].Filter.InputInterfaceMask; got != filter.InputInterfaceMask {
+				t.Fatalf("InputInterfaceMask = %q, want %q", got, filter.InputInterfaceMask)
+			}
+		})
 	}
 }
 

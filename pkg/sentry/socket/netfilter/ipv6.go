@@ -92,6 +92,9 @@ func getEntries6(table stack.Table, tablename linux.TableName) (linux.KernelIP6T
 		if rule.Filter.OutputInterfaceInvert {
 			entry.Entry.IPv6.InverseFlags |= linux.IP6T_INV_VIA_OUT
 		}
+		if rule.Filter.InputInterfaceInvert {
+			entry.Entry.IPv6.InverseFlags |= linux.IP6T_INV_VIA_IN
+		}
 		if rule.Filter.CheckProtocol {
 			entry.Entry.IPv6.Flags |= linux.IP6T_F_PROTO
 		}
