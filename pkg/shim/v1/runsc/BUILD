@@ -87,6 +87,7 @@ go_test(
         "//pkg/shim/v1/utils",
         "//runsc/specutils",
         "@com_github_containerd_cgroups_v3//cgroup1:go_default_library",
+        "@com_github_containerd_cgroups_v3//cgroup1/stats:go_default_library",
         "@com_github_containerd_cgroups_v3//cgroup2:go_default_library",
         "@com_github_containerd_console//:go_default_library",
         "@com_github_containerd_containerd_api//events:go_default_library",
