@@ -78,6 +78,7 @@ go_test(
         "//pkg/buffer",
         "//pkg/marshal",
         "//pkg/sentry/kernel/auth",
+        "//pkg/state",
         "//pkg/syserr",
         "//pkg/tcpip",
         "//pkg/tcpip/faketime",
