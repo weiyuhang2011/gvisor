@@ -11,6 +11,7 @@ go_library(
         "cgroup.go",
         "hostmm.go",
         "membarrier.go",
+        "mlock.go",
         "mseal_unsafe.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/hostmm",
@@ -27,7 +28,10 @@ go_library(
 go_test(
     name = "hostmm_test",
     size = "small",
-    srcs = ["mseal_test.go"],
+    srcs = [
+        "mlock_test.go",
+        "mseal_test.go",
+    ],
     embed = [":hostmm"],
     deps = ["@org_golang_x_sys//unix:go_default_library"],
 )

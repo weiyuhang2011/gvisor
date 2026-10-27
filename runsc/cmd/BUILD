@@ -60,6 +60,7 @@ go_library(
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/fscheckpoint",
+        "//pkg/sentry/hostmm",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/state/checkpointfiles",

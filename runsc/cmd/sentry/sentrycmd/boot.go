@@ -782,6 +782,16 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	timer.Reached("loader created")
 	// LINT.ThenChange(../../../container/boot_bench_test.go)
 
+	// Lock sentry binary's code and read-only pages into RAM to prevent
+	// the host kernel from evicting them under memory pressure. Placed
+	// after re-exec and privilege drop (mlock is released on execve), but
+	// before /proc umount and seccomp, and before PreSeccompCallback seals
+	// these mappings with mseal(2).
+	if err := hostmm.MlockSentryText(); err != nil {
+		log.Warningf("Failed to mlock sentry text: %v", err)
+	}
+	timer.Reached("sentry text mlocked")
+
 	// Fatalf exits the process and doesn't run defers.
 	// 'l' must be destroyed explicitly after this point!
 

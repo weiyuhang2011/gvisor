@@ -29,6 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
@@ -343,6 +344,12 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		default:
 			util.Fatalf("Failed to set RLIMIT_NOFILE: %v", err)
 		}
+	}
+
+	// Lock gofer binary's code pages before chroot (needs /proc/self/maps)
+	// and before seccomp (needs SYS_MLOCK).
+	if err := hostmm.MlockSentryText(); err != nil {
+		log.Warningf("Failed to mlock gofer text: %v", err)
 	}
 
 	if err := unix.Chroot(root); err != nil {
