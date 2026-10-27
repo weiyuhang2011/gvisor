@@ -151,7 +151,7 @@ func getUsage(k *kernel.Kernel, memCgIDs map[uint32]struct{}) uint64 {
 
 // Returns memory usage stats for all cgroup ids in memCgIDs.
 func getUsageStats(k *kernel.Kernel, memCgIDs map[uint32]struct{}) (usage.MemoryStats, uint64) {
-	k.MemoryFile().UpdateUsage(memCgIDs)
+	k.MemoryFile().UpdateUsageBounded()
 	var totalStats usage.MemoryStats
 	var totalBytes uint64
 	for id := range memCgIDs {

@@ -97,7 +97,7 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 		log.Warningf("could not get container memory usage from cgroups, error:  %v", err)
 
 		mem := cm.l.k.MemoryFile()
-		_ = mem.UpdateUsage(nil) // best effort to update.
+		mem.UpdateUsageBounded()
 		_, totalUsage := usage.MemoryAccounting.Copy()
 		if numContainers == 1 {
 			memUsage = totalUsage

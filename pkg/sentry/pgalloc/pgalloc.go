@@ -179,6 +179,14 @@ type MemoryFile struct {
 	ongoingCommitScan   atomicbitops.Bool
 	isSaving            bool
 
+	// bgScan is closed when the scan started by UpdateUsageBounded exits, and
+	// is nil if no such scan is running. bgScan is protected by bgScanMu.
+	bgScanMu sync.Mutex
+	bgScan   chan struct{}
+
+	// scanStopped is set by Destroy to stop background scans.
+	scanStopped atomic.Bool
+
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
 	// evictable is protected by mu.
@@ -506,6 +514,14 @@ func (f *MemoryFile) initFields() {
 //
 // Postconditions: None of f's methods may be called after Destroy.
 func (f *MemoryFile) Destroy() {
+	f.bgScanMu.Lock()
+	f.scanStopped.Store(true)
+	bgScan := f.bgScan
+	f.bgScanMu.Unlock()
+	if bgScan != nil {
+		<-bgScan
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.destroyed = true
@@ -1830,6 +1846,42 @@ func (f *MemoryFile) UpdateUsage(memCgIDs map[uint32]struct{}) error {
 	return err
 }
 
+// usageScanWait covers typical scans, but not the tens of seconds a scan takes
+// once a sandbox has many uncommitted pages.
+var usageScanWait = 2 * time.Second
+
+// UpdateUsageBounded is UpdateUsage(nil), which unlike UpdateUsage(memCgIDs) is
+// throttled and deduplicated, but waits at most usageScanWait. A longer scan
+// completes in the background for later callers.
+func (f *MemoryFile) UpdateUsageBounded() {
+	f.bgScanMu.Lock()
+	if f.scanStopped.Load() {
+		f.bgScanMu.Unlock()
+		return
+	}
+	// Join a running scan, which may still be waiting for f.mu.
+	done := f.bgScan
+	if done == nil {
+		done = make(chan struct{})
+		f.bgScan = done
+		go func() {
+			_ = f.UpdateUsage(nil)
+			f.bgScanMu.Lock()
+			f.bgScan = nil
+			f.bgScanMu.Unlock()
+			close(done)
+		}()
+	}
+	f.bgScanMu.Unlock()
+
+	timer := time.NewTimer(usageScanWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
 // updateUsageLocked attempts to detect commitment of previously-uncommitted
 // pages, and updates memory accounting to reflect newly-committed pages.
 //
@@ -1851,6 +1903,9 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 	maseg := f.memAcct.FirstSegment()
 	unscannedStart := uint64(0)
 	for maseg.Ok() {
+		if f.scanStopped.Load() {
+			return nil
+		}
 		ma := maseg.ValuePtr()
 		if ma.wasteOrReleasing {
 			// Skip scanning of waste and releasing pages. This isn't
