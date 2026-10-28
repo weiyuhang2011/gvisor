@@ -31,9 +31,9 @@ import (
 // newWedgedInit returns an Init whose runsc never answers.
 func newWedgedInit(t *testing.T) *Init {
 	t.Helper()
-	old := runscTimeout
-	runscTimeout = 500 * time.Millisecond
-	t.Cleanup(func() { runscTimeout = old })
+	oldRunsc, oldStatus := runscTimeout, statusTimeout
+	runscTimeout, statusTimeout = 500*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() { runscTimeout, statusTimeout = oldRunsc, oldStatus })
 	fake := filepath.Join(t.TempDir(), "fake-runsc")
 	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 60\n"), 0o755); err != nil {
 		t.Fatalf("failed to write fake runsc: %v", err)

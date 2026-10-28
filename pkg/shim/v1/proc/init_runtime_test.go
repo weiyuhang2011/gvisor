@@ -150,10 +150,13 @@ func (testProcessMonitor) Unsubscribe(chan runc.Exit) {}
 
 func newRuntimeWedgedInit(t *testing.T) *Init {
 	t.Helper()
-	old, oldLong := runscTimeout, runscLongOperationTimeout
+	old, oldLong, oldStatus := runscTimeout, runscLongOperationTimeout, statusTimeout
 	runscTimeout = 200 * time.Millisecond
 	runscLongOperationTimeout = runscTimeout
-	t.Cleanup(func() { runscTimeout, runscLongOperationTimeout = old, oldLong })
+	statusTimeout = runscTimeout
+	t.Cleanup(func() {
+		runscTimeout, runscLongOperationTimeout, statusTimeout = old, oldLong, oldStatus
+	})
 	fake := filepath.Join(t.TempDir(), "fake-runsc")
 	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 60\n"), 0o755); err != nil {
 		t.Fatalf("write fake runsc: %v", err)
@@ -446,6 +449,7 @@ func TestFuseStatusRetryPreservesOutcome(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := newRuntimeWedgedInit(t)
 			runscTimeout = 3 * time.Second
+			statusTimeout = 3 * time.Second
 			p.FuseAbort = true
 			result := "echo '{\"status\":\"running\"}'"
 			switch name {

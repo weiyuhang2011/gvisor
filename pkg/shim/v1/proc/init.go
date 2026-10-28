@@ -56,6 +56,12 @@ var (
 	unmountRootfs             = mount.UnmountAll
 )
 
+// statusTimeout bounds Status. containerd calls it right after a successful
+// Start, so a `runsc state` slowed by a loaded host must not fail the start;
+// it stays under kubelet's 2-minute StartContainer deadline so the shim error,
+// not a generic deadline, is reported.
+var statusTimeout = 90 * time.Second
+
 // Init represents an initial process for a container.
 type Init struct {
 	wg        sync.WaitGroup
@@ -358,7 +364,9 @@ func (p *Init) ExitedAt() time.Time {
 
 // Status returns the status of the process.
 func (p *Init) Status(ctx context.Context) (string, error) {
-	ctx, unlock, err := p.lockRuntime(ctx)
+	// Status gets its own timeout so a `runsc state` slowed by a loaded host
+	// does not fail a just-succeeded Start; see statusTimeout.
+	ctx, unlock, err := p.lockRuntimeFor(ctx, statusTimeout)
 	if err != nil {
 		return "", err
 	}
