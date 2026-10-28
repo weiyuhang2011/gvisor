@@ -384,6 +384,42 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	expectOneStartupHeapRelease(t, released)
 }
 
+// TestEventBeforeKernelStarts checks that Event reports empty stats without
+// touching l.k until the kernel has started.
+func TestEventBeforeKernelStarts(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	// A kernel with no TaskSet, as restore leaves l.k before LoadFrom.
+	k := l.k
+	l.k = &kernel.Kernel{}
+	defer func() {
+		l.mu.Lock()
+		l.state = created
+		l.mu.Unlock()
+		l.k = k
+	}()
+
+	for _, state := range []loaderState{created, restoringUnstarted, restoreFailed} {
+		l.mu.Lock()
+		l.state = state
+		l.mu.Unlock()
+		cid := l.sandboxID
+		var out sentryapi.EventOut
+		if err := l.ctrl.manager.Event(&cid, &out); err != nil {
+			t.Errorf("state %s: Event() failed: %v", state, err)
+			continue
+		}
+		if out.Event.ID != cid || out.Event.Type != "stats" || out.Event.Data.Pids.Current != 0 {
+			t.Errorf("state %s: got %+v, want empty stats for %q", state, out.Event, cid)
+		}
+	}
+}
+
 func TestRootContainerCreatedSignalExitsSandbox(t *testing.T) {
 	// Run the signal path in a subprocess because sandbox termination exits the caller.
 	if sig := os.Getenv("GVISOR_TEST_ROOT_CREATED_SIGNAL"); sig != "" {

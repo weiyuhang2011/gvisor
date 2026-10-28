@@ -62,6 +62,16 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 		},
 	}
 
+	// Restore replaces l.k after the sandbox leaves the created state and
+	// starts the kernel only once it is loaded, so l.k may be incomplete until
+	// the kernel has started. Report an empty snapshot until then.
+	cm.l.mu.Lock()
+	state := cm.l.state
+	cm.l.mu.Unlock()
+	if state != started && state != restoringStarted && state != restored {
+		return nil
+	}
+
 	// PIDs and check that container exists before going further.
 	pids, err := cm.l.pidsCount(*cid)
 	if err != nil {
