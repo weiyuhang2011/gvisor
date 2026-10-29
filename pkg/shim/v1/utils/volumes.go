@@ -442,8 +442,9 @@ func setSizeFromHostTmpfs(annotations map[string]string, volume, hostPath string
 // converted to a tmpfs mount inside the sandbox, otherwise shm_open(3) doesn't
 // use it (see where_is_shmfs() in glibc). Mount annotation hints are used to
 // instruct runsc to mount the same tmpfs volume in all containers inside the
-// pod. If the host path is a size-limited tmpfs, the sandbox tmpfs gets the
-// same size limit.
+// pod. The sandbox tmpfs keeps the default tmpfs size limit, which is half of
+// the total memory of the sandbox, unless the pod sets the options annotation
+// itself, e.g. "rw,size=10g", like `docker run --shm-size`.
 func configureShm(s *specs.Spec) (bool, error) {
 	const (
 		shmPath    = "/dev/shm"
@@ -477,11 +478,16 @@ func configureShm(s *specs.Spec) (bool, error) {
 				// containers, assume broad access for the master mount (it's tmpfs
 				// inside the sandbox anyways) and apply options to subcontainers as
 				// they bind mount individually.
-				s.Annotations[volumeKeyPrefix+devshmName+".options"] = "rw"
-				// The host /dev/shm is usually a size-limited tmpfs, e.g. containerd
-				// mounts a 64MiB tmpfs for each pod. Apply the same limit inside the
-				// sandbox.
-				setSizeFromHostTmpfs(s.Annotations, devshmName, m.Source)
+				//
+				// No size from the host tmpfs: containerd's per-pod /dev/shm is a
+				// fixed 64MiB that the pod cannot change, which breaks workloads
+				// such as Chromium and PyTorch DataLoader that ran with the default
+				// limit. Restore spec validation compares this value verbatim, so
+				// it must come only from the pod spec and default to "rw", as
+				// written by shims that never added a size.
+				if _, ok := s.Annotations[volumeKeyPrefix+devshmName+".options"]; !ok {
+					s.Annotations[volumeKeyPrefix+devshmName+".options"] = "rw"
+				}
 				updated = true
 			}
 

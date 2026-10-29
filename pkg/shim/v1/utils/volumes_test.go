@@ -685,7 +685,43 @@ func TestUpdateVolumeAnnotations(t *testing.T) {
 					ContainerTypeAnnotation:                   containerTypeSandbox,
 					volumeKeyPrefix + devshmName + ".share":   "pod",
 					volumeKeyPrefix + devshmName + ".type":    "tmpfs",
-					volumeKeyPrefix + devshmName + ".options": "rw,size=67108864",
+					volumeKeyPrefix + devshmName + ".options": "rw",
+					volumeKeyPrefix + devshmName + ".source":  testShmPath,
+				},
+				Mounts: []specs.Mount{
+					{
+						Destination: "/dev/shm",
+						Type:        "tmpfs",
+						Source:      testShmPath,
+						Options:     []string{"ro", "nosuid", "nodev", "noexec"},
+					},
+				},
+			},
+		},
+		{
+			name: "shm-sandbox-pod-options",
+			spec: &specs.Spec{
+				Annotations: map[string]string{
+					sandboxLogDirAnnotation:                   testLogDirPath,
+					ContainerTypeAnnotation:                   containerTypeSandbox,
+					volumeKeyPrefix + devshmName + ".options": "rw,size=10g",
+				},
+				Mounts: []specs.Mount{
+					{
+						Destination: "/dev/shm",
+						Type:        "bind",
+						Source:      testShmPath,
+						Options:     []string{"rbind", "ro", "nosuid", "nodev", "noexec"},
+					},
+				},
+			},
+			expected: &specs.Spec{
+				Annotations: map[string]string{
+					sandboxLogDirAnnotation:                   testLogDirPath,
+					ContainerTypeAnnotation:                   containerTypeSandbox,
+					volumeKeyPrefix + devshmName + ".share":   "pod",
+					volumeKeyPrefix + devshmName + ".type":    "tmpfs",
+					volumeKeyPrefix + devshmName + ".options": "rw,size=10g",
 					volumeKeyPrefix + devshmName + ".source":  testShmPath,
 				},
 				Mounts: []specs.Mount{
