@@ -209,6 +209,7 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 	child := fs.newDentry()
 	topLookupLayer := lookupLayerNone
 	var lookupErr error
+	var upperKey layerDevNoAndIno
 
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	parent.iterLayers(func(parentVD vfs.VirtualDentry, isUpper bool) bool {
@@ -284,6 +285,7 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 		if isUpper {
 			child.upperVD = childVD
 			child.copiedUp = atomicbitops.FromUint32(1)
+			upperKey = layerDevNoAndIno{layerDevNumber{stat.DevMajor, stat.DevMinor}, stat.Ino}
 		} else {
 			child.lowerVDs = append(child.lowerVDs, childVD)
 		}
@@ -314,6 +316,7 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			child.devMajor = atomicbitops.FromUint32(stat.DevMajor)
 			child.devMinor = atomicbitops.FromUint32(stat.DevMinor)
 			child.ino = atomicbitops.FromUint64(stat.Ino)
+			child.nlink = atomicbitops.FromUint32(stat.Nlink)
 			child.landlockLinked = statMask&linux.STATX_NLINK != 0 && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1
 		}
 
@@ -360,19 +363,23 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			layerDevNumber: layerDevNumber{child.devMajor.RacyLoad(), child.devMinor.RacyLoad()},
 			ino:            child.ino.RacyLoad(),
 		}
-		child.ino.Store(fs.newDirIno(orig))
+		if child.upperVD.Ok() && len(child.lowerVDs) != 0 {
+			child.ino.Store(fs.newMergedDirIno(child, orig, upperKey))
+		} else {
+			child.ino.Store(fs.lookupIno(ctx, child, orig))
+		}
 		child.dirInoHash = orig
 		child.devMajor = atomicbitops.FromUint32(linux.UNNAMED_MAJOR)
 		child.devMinor = atomicbitops.FromUint32(fs.dirDevMinor)
-	} else if !child.upperVD.Ok() {
-		childDevMinor, err := fs.getLowerDevMinor(child.devMajor.RacyLoad(), child.devMinor.RacyLoad())
-		if err != nil {
-			ctx.Infof("overlay.filesystem.lookupLocked: failed to map lower layer device number (%d, %d) to an overlay-specific device number: %v", child.devMajor.RacyLoad(), child.devMinor.RacyLoad(), err)
-			child.destroyLocked(ctx)
-			return nil, topLookupLayer, err
-		}
+	} else if !child.isSpecialFile() {
+		// FDs for special files are backed directly by the layer file, so
+		// fstat reports the layer's numbers; stat must agree.
+		child.ino.Store(fs.lookupIno(ctx, child, layerDevNoAndIno{
+			layerDevNumber: layerDevNumber{child.devMajor.RacyLoad(), child.devMinor.RacyLoad()},
+			ino:            child.ino.RacyLoad(),
+		}))
 		child.devMajor = atomicbitops.FromUint32(linux.UNNAMED_MAJOR)
-		child.devMinor = atomicbitops.FromUint32(childDevMinor)
+		child.devMinor = atomicbitops.FromUint32(fs.dirDevMinor)
 	}
 
 	parent.IncRef()
@@ -1605,6 +1612,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	vfsObj.RenameBegin(&handle)
 	delete(oldParent.children, oldName)
 	if replaced != nil {
+		fs.releaseUpperIno(ctx, replaced)
 		// Lower dentries of replaced are not reachable from the overlay anymore.
 		// NOTE(b/237573779): Ask lower filesystem to release resources for this
 		// dentry whenever possible to reduce resource usage.
@@ -1792,6 +1800,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	delete(parent.children, name)
+	fs.releaseUpperIno(ctx, child)
 	fs.releaseDirIno(child.dirInoHash)
 	ds = appendDentry(ds, child)
 	parent.dirents = nil
@@ -2114,6 +2123,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	delete(parent.children, name)
+	fs.releaseUpperIno(ctx, child)
 	if !child.isDir() {
 		// Once a whiteout is created, non-directory dentries on the lower layers
 		// are no longer reachable from the overlayfs. Ask filesystems to release

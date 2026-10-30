@@ -393,9 +393,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			cleanupUndoCopyUp()
 			return linuxerr.EREMOTE
 		}
-		d.devMajor.Store(upperStat.DevMajor)
-		d.devMinor.Store(upperStat.DevMinor)
-		d.ino.Store(upperStat.Ino)
+		d.fs.setCopiedUpIno(ctx, d, &upperStat)
 
 		// Lower level dentries for non-directories are no longer accessible from
 		// the overlayfs anymore after copyup. Ask filesystems to release their
@@ -403,6 +401,9 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		for _, lowerDentry := range d.lowerVDs {
 			lowerDentry.Dentry().MarkEvictable()
 		}
+	} else if err := d.fs.keepCopiedUpDirIno(ctx, d); err != nil {
+		cleanupUndoCopyUp()
+		return err
 	}
 
 	if mmapOpts != nil && mmapOpts.Mappable != nil {
@@ -572,7 +573,7 @@ func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) er
 //
 // Preconditions: Same as copyUpDescendantsLocked.
 func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*dentry, depth int) error {
-	dirents, err := d.getDirentsLocked(ctx)
+	dirents, err := d.getDirentsLocked(ctx, ds)
 	if err != nil {
 		return err
 	}

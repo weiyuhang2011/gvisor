@@ -23,6 +23,8 @@
 //			dentry.dirMu
 //		    dentry.copyMu
 //		      filesystem.devMu
+//		      filesystem.linksMu
+//		        filesystem.dirInoCacheMu
 //		      *** "memmap.Mappable/MappingIdentity locks" below this point
 //		      dentry.mapsMu
 //		        *** "memmap.Mappable locks taken by Translate" below this point
@@ -127,19 +129,14 @@ type filesystem struct {
 	createCredsMu createCredsMutex `state:"nosave"`
 	createCreds   map[createCredsKey]*auth.Credentials
 
-	// dirDevMinor is the device minor number used for directories. dirDevMinor
-	// is immutable.
+	// dirDevMinor is the device minor number of all files except special
+	// files, which report their layer's device number. dirDevMinor is
+	// immutable.
 	dirDevMinor uint32
 
-	// lowerDevMinors maps device numbers from lower layer filesystems to
-	// device minor numbers assigned to non-directory files originating from
-	// that filesystem. (This remapping is necessary for lower layers because a
-	// file on a lower layer, and that same file on an overlay, are
-	// distinguishable because they will diverge after copy-up; this isn't true
-	// for non-directory files already on the upper layer.) lowerDevMinors is
-	// protected by devMu.
-	devMu          devMutex `state:"nosave"`
-	lowerDevMinors map[layerDevNumber]uint32
+	// devMu protects inoState.fsids and inoState.lastFsid.
+	devMu devMutex `state:"nosave"`
+	inoState
 
 	// renameMu synchronizes renaming with non-renaming operations in order to
 	// ensure consistent lock ordering between dentry.dirMu in different
@@ -150,14 +147,16 @@ type filesystem struct {
 	// required by genericfstree.
 	ancestryMu ancestryRWMutex `state:"nosave"`
 
-	// dirInoCache caches overlay-private directory inode numbers by mapped
-	// bottommost device numbers and inode number. dirInoCache is protected by
-	// dirInoCacheMu.
+	// dirInoCache maps layer files to the inode numbers that layerIno() does
+	// not derive from their layer inode numbers: numbers allocated by
+	// allocInoLocked(), and the numbers that copied-up files and directories
+	// kept.
+	// dirInoCache is protected by dirInoCacheMu.
 	dirInoCacheMu dirInoCacheMutex `state:"nosave"`
 	dirInoCache   map[layerDevNoAndIno]uint64
 
-	// lastDirIno is the last inode number assigned to a directory. lastDirIno
-	// is protected by dirInoCacheMu.
+	// lastDirIno is the number of inode numbers allocated by allocInoLocked().
+	// lastDirIno is protected by dirInoCacheMu.
 	lastDirIno uint64
 
 	// noxattr is true if overlay metadata xattrs cannot be used on the upper
@@ -546,7 +545,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		}
 	}
 
-	// Allocate dirDevMinor. lowerDevMinors are allocated dynamically.
+	// Allocate dirDevMinor, used by all files except special files.
 	dirDevMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
 		return nil, nil, err
@@ -574,7 +573,6 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		xattrPrefix:     xattrPrefix,
 		xattrOpaque:     xattrPrefix + "opaque",
 		dirDevMinor:     dirDevMinor,
-		lowerDevMinors:  make(map[layerDevNumber]uint32),
 		dirInoCache:     make(map[layerDevNoAndIno]uint64),
 		maxFilenameLen:  linux.NAME_MAX,
 		stackDepth:      stackDepth,
@@ -691,6 +689,9 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	root.defaultACL.Store(rootDefaultACL)
 	root.uid = atomicbitops.FromUint32(rootStat.UID)
 	root.gid = atomicbitops.FromUint32(rootStat.GID)
+	if err := fs.initInoState(ctx, &rootStat); err != nil {
+		return nil, nil, err
+	}
 	if rootStat.Mode&linux.S_IFMT == linux.S_IFDIR {
 		root.devMajor = atomicbitops.FromUint32(linux.UNNAMED_MAJOR)
 		root.devMinor = atomicbitops.FromUint32(fs.dirDevMinor)
@@ -700,17 +701,15 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			layerDevNumber: layerDevNumber{rootStat.DevMajor, rootStat.DevMinor},
 			ino:            rootStat.Ino,
 		}
-		root.ino.Store(fs.newDirIno(orig))
+		root.ino.Store(fs.layerIno(ctx, orig))
 		root.dirInoHash = orig
-	} else if !root.upperVD.Ok() {
+	} else if !root.isSpecialFile() {
 		root.devMajor = atomicbitops.FromUint32(linux.UNNAMED_MAJOR)
-		rootDevMinor, err := fs.getLowerDevMinor(rootStat.DevMajor, rootStat.DevMinor)
-		if err != nil {
-			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to get device number for root: %v", err)
-			return nil, nil, err
-		}
-		root.devMinor = atomicbitops.FromUint32(rootDevMinor)
-		root.ino.Store(rootStat.Ino)
+		root.devMinor = atomicbitops.FromUint32(fs.dirDevMinor)
+		root.ino.Store(fs.layerIno(ctx, layerDevNoAndIno{
+			layerDevNumber: layerDevNumber{rootStat.DevMajor, rootStat.DevMinor},
+			ino:            rootStat.Ino,
+		}))
 	} else {
 		root.devMajor = atomicbitops.FromUint32(rootStat.DevMajor)
 		root.devMinor = atomicbitops.FromUint32(rootStat.DevMinor)
@@ -780,9 +779,6 @@ func clonePrivateMount(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds
 func (fs *filesystem) Release(ctx context.Context) {
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	vfsObj.PutAnonBlockDevMinor(fs.dirDevMinor)
-	for _, lowerDevMinor := range fs.lowerDevMinors {
-		vfsObj.PutAnonBlockDevMinor(lowerDevMinor)
-	}
 	if fs.opts.UpperRoot.Ok() {
 		fs.opts.UpperRoot.DecRef(ctx)
 	}
@@ -871,37 +867,10 @@ func (fs *filesystem) statFS(ctx context.Context) (linux.Statfs, error) {
 	return fsstat, nil
 }
 
-func (fs *filesystem) newDirIno(orig layerDevNoAndIno) uint64 {
-	fs.dirInoCacheMu.Lock()
-	defer fs.dirInoCacheMu.Unlock()
-	if ino, ok := fs.dirInoCache[orig]; ok {
-		return ino
-	}
-	fs.lastDirIno++
-	newIno := fs.lastDirIno
-	fs.dirInoCache[orig] = newIno
-	return newIno
-}
-
 func (fs *filesystem) releaseDirIno(orig layerDevNoAndIno) {
 	fs.dirInoCacheMu.Lock()
 	defer fs.dirInoCacheMu.Unlock()
 	delete(fs.dirInoCache, orig)
-}
-
-func (fs *filesystem) getLowerDevMinor(layerMajor, layerMinor uint32) (uint32, error) {
-	fs.devMu.Lock()
-	defer fs.devMu.Unlock()
-	orig := layerDevNumber{layerMajor, layerMinor}
-	if minor, ok := fs.lowerDevMinors[orig]; ok {
-		return minor, nil
-	}
-	minor, err := fs.vfsfs.VirtualFilesystem().GetAnonBlockDevMinor()
-	if err != nil {
-		return 0, err
-	}
-	fs.lowerDevMinors[orig] = minor
-	return minor, nil
 }
 
 // TarUpperLayer implements vfs.TarSerializer.TarUpperLayer.
@@ -959,6 +928,8 @@ type dentry struct {
 	dirents         []vfs.Dirent `state:"nosave"`
 	direntsCopiedUp bool         `state:"nosave"`
 
+	dentryInoState `state:"nosave"`
+
 	// upperVD and lowerVDs are the files from the overlay filesystem's layers
 	// that comprise the file on the overlay filesystem.
 	//
@@ -978,6 +949,12 @@ type dentry struct {
 	devMajor atomicbitops.Uint32
 	devMinor atomicbitops.Uint32
 	ino      atomicbitops.Uint64
+
+	// nlink is the topmost layer's link count at lookup, immutable after this
+	// dentry is published, so a copy-up cannot change the inode-number choice
+	// of a reader that observed copiedUp == 0. stat and fstat get the current
+	// layer's link count.
+	nlink atomicbitops.Uint32
 
 	// If this dentry represents a regular file, then:
 	//
@@ -1159,6 +1136,8 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
 
+	d.releaseKeptIno()
+
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
 	}
@@ -1173,6 +1152,11 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 		parent.dirMu.NestedLock(dirIdx)
 		if !d.vfsd.IsDead() {
 			delete(parent.children, d.name)
+			if d.keepsIno.Load() {
+				// parent.dirents may hold d's inode number, which a new
+				// lookup of d's file may not report.
+				parent.dirents = nil
+			}
 		}
 		parent.dirMu.NestedUnlock(dirIdx)
 		// Drop the reference held by d on its parent without recursively

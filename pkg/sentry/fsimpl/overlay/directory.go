@@ -26,6 +26,16 @@ func (d *dentry) isDir() bool {
 	return d.mode.Load()&linux.S_IFMT == linux.S_IFDIR
 }
 
+// isSpecialFile reports whether d is a FIFO, socket, or device node.
+func (d *dentry) isSpecialFile() bool {
+	switch d.mode.Load() & linux.S_IFMT {
+	case linux.S_IFIFO, linux.S_IFSOCK, linux.S_IFCHR, linux.S_IFBLK:
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *dentry) isSGIDSet() bool {
 	return d.mode.Load()&linux.ModeSetGID != 0
 }
@@ -121,6 +131,10 @@ type directoryFD struct {
 	mu      directoryFDMutex `state:"nosave"`
 	off     int64
 	dirents []vfs.Dirent
+
+	// direntsRestored is set if dirents was read before restore, so that the
+	// inode numbers in it may be stale; see filesystem.holdRestoredInos().
+	direntsRestored bool `state:"nosave"`
 }
 
 func (fd *directoryFD) lockIndex() directoryFDlockNameIndex {
@@ -153,7 +167,12 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 			return err
 		}
 		fd.dirents = ds
+	} else if fd.direntsRestored {
+		if err := fd.refreshDirentInosLocked(ctx, d); err != nil {
+			return err
+		}
 	}
+	fd.direntsRestored = false
 
 	for fd.off < int64(len(fd.dirents)) {
 		if err := cb.Handle(fd.dirents[fd.off]); err != nil {
@@ -166,34 +185,38 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 
 // Preconditions: d.isDir().
 func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
-	renameIdx := d.fs.renameLockIndex()
-	d.fs.renameMu.NestedRLock(renameIdx)
-	defer d.fs.renameMu.NestedRUnlock(renameIdx)
+	var ds *[]*dentry
+	d.fs.renameMu.NestedRLock(d.fs.renameLockIndex())
+	defer d.fs.renameMuRUnlockAndCheckDrop(ctx, &ds)
 	dirIdx := d.dirLockIndex(dirLockD1)
 	d.dirMu.NestedLock(dirIdx)
 	defer d.dirMu.NestedUnlock(dirIdx)
-	return d.getDirentsLocked(ctx)
+	return d.getDirentsLocked(ctx, &ds)
 }
 
 // getDirentsLocked returns d's merged directory entries. Reading a layer
 // directory's entries needs LANDLOCK_ACCESS_FS_READ_DIR on it from d.fs's
 // creator's domain (see filesystem.checkLayerAccess). Entries cached in
-// d.dirents are returned without a new check, unless they were read before d
-// was copied up: the check of d's upper layer directory has not been made
-// then, so the entries are read again. Copying d up does not clear d.dirents
-// itself, since callers of copy-up may already hold d.dirMu.
+// d.dirents are returned without a new check, unless a child's inode number
+// changed on copy-up (see direntsStale) or they were read before d was copied
+// up: the check of d's upper layer directory has not been made then, so the
+// entries are read again. Copying d up does not clear d.dirents itself, since
+// callers of copy-up may already hold d.dirMu.
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
-func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
+func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Dirent, error) {
 	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
 	// layer is among the layers merged below.
 	copiedUp := d.isCopiedUp()
-	if d.dirents != nil && (d.direntsCopiedUp || !copiedUp) {
+	if d.dirents != nil && d.direntsStale.Load() == 0 && (d.direntsCopiedUp || !copiedUp) {
 		return d.dirents, nil
 	}
+	// A failed rebuild must not leave the stale dirents cached.
+	d.dirents = nil
+	d.direntsStale.Store(0)
 
 	parent := genericParentOrSelf(d)
 	dirents := []vfs.Dirent{
@@ -214,17 +237,36 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	// Merge dirents from all layers comprising this directory.
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
 	var readdirErr error
-	prevDirents := make(map[string]struct{})
+	// layers, starts and merged are as for d.setDirentInosLocked().
+	// prevDirents maps names seen in previous layers to their index in
+	// dirents, or -1 for possible whiteouts.
+	var layers []layerDevNumber
+	var starts []int
+	var merged map[int]struct{}
+	prevDirents := make(map[string]int)
 	var maybeWhiteouts []vfs.Dirent
+	appendDirent := func(dirent vfs.Dirent) {
+		prevDirents[dirent.Name] = len(dirents)
+		dirent.NextOff = int64(len(dirents) + 1)
+		dirents = append(dirents, dirent)
+	}
 	d.iterLayers(func(layerVD vfs.VirtualDentry, isUpper bool) bool {
 		if err := d.fs.checkLayerAccess(ctx, layerVD, linux.LANDLOCK_ACCESS_FS_READ_DIR); err != nil {
 			readdirErr = err
 			return false
 		}
-		layerFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &vfs.PathOperation{
+		layerPop := &vfs.PathOperation{
 			Root:  layerVD,
 			Start: layerVD,
-		}, &vfs.OpenOptions{
+		}
+		layerStat, err := vfsObj.StatAt(ctx, d.fs.creds, layerPop, &vfs.StatOptions{})
+		if err != nil {
+			readdirErr = err
+			return false
+		}
+		layers = append(layers, layerDevNumber{layerStat.DevMajor, layerStat.DevMinor})
+		starts = append(starts, len(dirents))
+		layerFD, err := vfsObj.OpenAt(ctx, d.fs.creds, layerPop, &vfs.OpenOptions{
 			Flags: linux.O_RDONLY | linux.O_DIRECTORY,
 		})
 		if err != nil {
@@ -240,20 +282,25 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 			if dirent.Name == "." || dirent.Name == ".." {
 				return nil
 			}
-			if _, ok := prevDirents[dirent.Name]; ok {
+			if i, ok := prevDirents[dirent.Name]; ok {
 				// This file is hidden by, or merged with, another file with
 				// the same name in a previous layer.
+				if i >= 0 && dirent.Type == linux.DT_DIR && dirents[i].Type == linux.DT_DIR {
+					if merged == nil {
+						merged = make(map[int]struct{})
+					}
+					merged[i] = struct{}{}
+				}
 				return nil
 			}
-			prevDirents[dirent.Name] = struct{}{}
 			if dirent.Type == linux.DT_CHR {
 				// We can't determine if this file is a whiteout while holding
 				// locks held by layerFD.IterDirents().
+				prevDirents[dirent.Name] = -1
 				maybeWhiteouts = append(maybeWhiteouts, dirent)
 				return nil
 			}
-			dirent.NextOff = int64(len(dirents) + 1)
-			dirents = append(dirents, dirent)
+			appendDirent(dirent)
 			return nil
 		}))
 		if err != nil {
@@ -279,14 +326,15 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 				// This file is a whiteout; don't emit a dirent for it.
 				continue
 			}
-			dirent.NextOff = int64(len(dirents) + 1)
-			dirents = append(dirents, dirent)
+			appendDirent(dirent)
 		}
 		return true
 	})
 	if readdirErr != nil {
 		return nil, readdirErr
 	}
+
+	d.setDirentInosLocked(ctx, dirents, layers, starts, merged, ds)
 
 	// Cache dirents for future directoryFDs.
 	d.dirents = dirents

@@ -140,6 +140,7 @@ go_library(
         "directory.go",
         "filesystem.go",
         "fstree.go",
+        "ino.go",
         "maps_mutex.go",
         "overlay.go",
         "regular_file.go",
@@ -178,14 +179,17 @@ go_library(
 go_test(
     name = "overlay_test",
     size = "small",
-    srcs = ["save_restore_test.go"],
+    srcs = [
+        "ino_test.go",
+        "overlay_test.go",
+    ],
     embed = [":overlay"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
-        "//pkg/errors/linuxerr",
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/vfs",
     ],
