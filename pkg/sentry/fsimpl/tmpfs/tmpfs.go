@@ -412,7 +412,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if err != nil {
 		return nil, nil, err
 	}
-	clock := ktime.RealtimeClockFromContext(ctx)
+	clock := ktime.CoarseRealtimeClockFromContext(ctx)
 	memUsage := usage.Tmpfs
 	if tmpfsOpts.Usage != nil {
 		memUsage = *tmpfsOpts.Usage

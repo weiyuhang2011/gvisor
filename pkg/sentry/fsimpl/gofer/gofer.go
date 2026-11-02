@@ -691,7 +691,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		mf:                mf,
 		opts:              fsopts,
 		iopts:             iopts,
-		clock:             ktime.RealtimeClockFromContext(ctx),
+		clock:             ktime.CoarseRealtimeClockFromContext(ctx),
 		devMinor:          devMinor,
 		inoByKey:          make(map[inoKey]uint64),
 		inodeByKey:        make(map[inoKey]*inode),

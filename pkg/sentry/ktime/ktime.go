@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 )
 
@@ -212,6 +213,99 @@ type Clock interface {
 	// expirations to the given Listener. The Timer is initially stopped
 	// and has no first expiration or period configured.
 	NewTimer(Listener) Timer
+}
+
+// Linux kernel timer tick constants.
+//
+// The Linux kernel's ktime_get_coarse_real_ts64() returns a cached time
+// value that is only updated on each timer tick. The tick period depends
+// on CONFIG_HZ:
+//
+//	CONFIG_HZ=100  → 10ms   (10000000 ns)
+//	CONFIG_HZ=250  →  4ms   ( 4000000 ns)  ← linux default
+//	CONFIG_HZ=300  → ~3.3ms ( 3333333 ns)
+//	CONFIG_HZ=1000 →  1ms   ( 1000000 ns)
+const (
+	// DefaultHZ is the assumed Linux kernel CONFIG_HZ value.
+	// 1000 matches the actual tlinux host kernel CONFIG_HZ=1000 (verified via
+	// /boot/config and CLOCK_REALTIME_COARSE sampling showing ~1ms tick).
+	DefaultHZ = 1000
+
+	// TickNS is the timer tick period in nanoseconds, matching
+	// Linux's TICK_NSEC = NSEC_PER_SEC / HZ.
+	TickNS = int64(1e9 / DefaultHZ) // 1000000 ns = 1ms
+)
+
+// CoarseClock wraps a Clock and caches the time value, updating it at most
+// once per tick granularity. This models the Linux kernel's
+// ktime_get_coarse_real_ts64(), which returns the cached xtime value that
+// is only updated on each timer tick (every 1/HZ seconds, typically 1-4ms).
+//
+// File timestamps in the Linux kernel use current_time() which calls
+// ktime_get_coarse_real_ts64(), so sequential file operations within
+// the same tick window get identical timestamps.
+//
+// +stateify savable
+type CoarseClock struct {
+	// underlying is the precise clock source.
+	underlying Clock
+
+	// granularity is the tick period in nanoseconds (e.g., 4000000 for
+	// CONFIG_HZ=250). The cached value is refreshed when the underlying
+	// clock advances past the current tick boundary.
+	granularity int64
+
+	// cachedNS is the last cached time in nanoseconds. This is the precise
+	// nanosecond value captured at the tick boundary (not truncated to
+	// tick-aligned values), matching Linux's xtime semantics.
+	cachedNS atomicbitops.Int64
+
+	// cachedTick is the tick number of the cached value (cachedNS /
+	// granularity), used to detect when a refresh is needed.
+	cachedTick atomicbitops.Int64
+}
+
+// NewCoarseClock creates a CoarseClock that truncates the given clock to
+// the specified granularity. granularity is in nanoseconds and should match
+// the Linux kernel's tick period (1e9/HZ).
+func NewCoarseClock(underlying Clock, granularity int64) *CoarseClock {
+	if granularity <= 0 {
+		granularity = TickNS
+	}
+	return &CoarseClock{
+		underlying:  underlying,
+		granularity: granularity,
+	}
+}
+
+// Now implements Clock.Now. It returns a time value with tick-level
+// granularity, matching Linux ktime_get_coarse_real_ts64() behavior.
+//
+// Linux's coarse clock caches the precise xtime value at each tick boundary
+// and returns that same value until the next tick. The cached value retains
+// full nanosecond precision — "coarse" means the value doesn't update between
+// ticks, NOT that nanoseconds are truncated to tick-aligned values.
+func (c *CoarseClock) Now() Time {
+	now := c.underlying.Now().Nanoseconds()
+	tick := now / c.granularity
+	if oldTick := c.cachedTick.Load(); tick != oldTick {
+		// Entered a different tick; cache the current precise nanosecond
+		// value (not tick * granularity). This matches Linux behavior
+		// where xtime retains full nanosecond precision. Refreshing on a
+		// backward step too keeps the cache from freezing at a future value
+		// until real time catches up, e.g. after restore on a host whose
+		// clock is behind.
+		c.cachedNS.Store(now)
+		c.cachedTick.Store(tick)
+		return FromNanoseconds(now)
+	}
+	return FromNanoseconds(c.cachedNS.Load())
+}
+
+// NewTimer implements Clock.NewTimer. Timers use the underlying precise
+// clock for accurate expiration, not the coarse clock.
+func (c *CoarseClock) NewTimer(l Listener) Timer {
+	return c.underlying.NewTimer(l)
 }
 
 // Timer is an optionally-periodic timer. Timer's semantics support the

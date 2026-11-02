@@ -363,7 +363,7 @@ func newFUSEFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsTyp
 		devMinor: devMinor,
 		opts:     opts,
 		conn:     fuseFD.conn,
-		clock:    ktime.RealtimeClockFromContext(ctx),
+		clock:    ktime.CoarseRealtimeClockFromContext(ctx),
 	}
 	fs.LookupBeforeCreate = true
 	fs.VFSFilesystem().Init(vfsObj, fsType, fs)

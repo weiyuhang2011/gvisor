@@ -82,6 +82,7 @@ go_test(
     name = "ktime_test",
     size = "small",
     srcs = [
+        "coarse_clock_test.go",
         "synthetic_timer_test.go",
     ],
     embed = [":ktime"],

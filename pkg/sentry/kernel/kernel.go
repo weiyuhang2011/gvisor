@@ -1462,6 +1462,8 @@ func (ctx *createProcessContext) Value(key any) any {
 		return ctx.kernel.RootNetworkNamespace().Stack()
 	case ktime.CtxRealtimeClock:
 		return ctx.kernel.RealtimeClock()
+	case ktime.CtxCoarseRealtimeClock:
+		return ctx.kernel.CoarseRealtimeClock()
 	case limits.CtxLimits:
 		return ctx.args.Limits
 	case pgalloc.CtxMemoryCgroupID:
@@ -2266,6 +2268,13 @@ func (k *Kernel) ApplicationCores() uint {
 // RealtimeClock returns the application CLOCK_REALTIME clock.
 func (k *Kernel) RealtimeClock() ktime.SampledClock {
 	return k.timekeeper.realtimeClock
+}
+
+// CoarseRealtimeClock returns the coarse realtime clock used for filesystem
+// timestamps. This models the Linux kernel's current_time() which uses
+// ktime_get_coarse_real_ts64().
+func (k *Kernel) CoarseRealtimeClock() ktime.Clock {
+	return k.timekeeper.coarseRealtimeClock
 }
 
 // MonotonicClock returns the application CLOCK_MONOTONIC clock.

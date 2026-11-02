@@ -57,6 +57,12 @@ type Timekeeper struct {
 	// realtimeClock is a ktime.Clock based on timekeeper's Realtime.
 	realtimeClock *timekeeperClock
 
+	// coarseRealtimeClock is a ktime.CoarseClock wrapping realtimeClock,
+	// used for filesystem timestamps to match the Linux kernel's
+	// current_time() which calls ktime_get_coarse_real_ts64(). The coarse
+	// clock truncates time to tick-level granularity (1/HZ seconds).
+	coarseRealtimeClock *ktime.CoarseClock
+
 	// monotonicClock is a ktime.Clock based on timekeeper's Monotonic.
 	monotonicClock *timekeeperClock
 
@@ -189,6 +195,9 @@ func NewTimekeeper() *Timekeeper {
 	t.realtimeClock = &timekeeperClock{tk: &t, c: sentrytime.Realtime}
 	t.monotonicClock = &timekeeperClock{tk: &t, c: sentrytime.Monotonic}
 	t.boottimeClock = &timekeeperClock{tk: &t, c: sentrytime.Boottime}
+	// CoarseClock with TickNS granularity matches Linux CONFIG_HZ,
+	// which is the most common kernel configuration.
+	t.coarseRealtimeClock = ktime.NewCoarseClock(t.realtimeClock, ktime.TickNS)
 	return &t
 }
 

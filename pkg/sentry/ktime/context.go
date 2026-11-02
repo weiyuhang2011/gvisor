@@ -24,6 +24,11 @@ type contextID int
 const (
 	// CtxRealtimeClock is a Context.Value key for the current real time.
 	CtxRealtimeClock contextID = iota
+
+	// CtxCoarseRealtimeClock is a Context.Value key for the coarse real
+	// time clock used by filesystem timestamps. This models the Linux
+	// kernel's current_time() which uses ktime_get_coarse_real_ts64().
+	CtxCoarseRealtimeClock
 )
 
 // RealtimeClockFromContext returns the real time clock associated with context
@@ -33,6 +38,16 @@ func RealtimeClockFromContext(ctx context.Context) Clock {
 		return v.(Clock)
 	}
 	return nil
+}
+
+// CoarseRealtimeClockFromContext returns the coarse real time clock associated
+// with context ctx, used for filesystem timestamps. If no coarse clock is
+// registered, falls back to the precise realtime clock.
+func CoarseRealtimeClockFromContext(ctx context.Context) Clock {
+	if v := ctx.Value(CtxCoarseRealtimeClock); v != nil {
+		return v.(Clock)
+	}
+	return RealtimeClockFromContext(ctx)
 }
 
 // NowFromContext returns the current real time associated with context ctx.
