@@ -251,6 +251,7 @@ func New(conf *config.Config, args Args) (*Container, error) {
 	if err := modifySpecForDirectfs(conf, args.Spec); err != nil {
 		return nil, fmt.Errorf("failed to modify spec for directfs: %v", err)
 	}
+	args.Spec.Mounts = append(args.Spec.Mounts, specutils.NVProxyGraphicsMounts(args.Spec, conf)...)
 
 	sandboxID := args.ID
 	if !specutils.IsRootContainer(args.Spec) {

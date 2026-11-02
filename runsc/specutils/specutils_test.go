@@ -831,6 +831,225 @@ func TestNvidiaDriverCapabilities(t *testing.T) {
 	}
 }
 
+type fakeFileInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (fi fakeFileInfo) Mode() os.FileMode { return fi.mode }
+
+func TestNVProxyGraphicsMounts(t *testing.T) {
+	const (
+		icd        = "/etc/vulkan/icd.d/nvidia_icd.json"
+		icdShare   = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+		layers     = "/etc/vulkan/implicit_layer.d/nvidia_layers.json"
+		eglEtc     = "/etc/glvnd/egl_vendor.d/10_nvidia.json"
+		eglLocal   = "/usr/local/share/glvnd/egl_vendor.d/10_nvidia.json"
+		egl        = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+		optixLocal = "/usr/local/share/nvidia/nvoptix.bin"
+		optix      = "/usr/share/nvidia/nvoptix.bin"
+		regular    = os.FileMode(0644)
+		dir        = os.ModeDir | 0755
+	)
+	archICD := nvproxyVulkanArchICD()
+	if runtime.GOARCH == "amd64" && archICD != "vulkan/icd.d/nvidia_icd.x86_64.json" {
+		t.Errorf("nvproxyVulkanArchICD() = %q, want vulkan/icd.d/nvidia_icd.x86_64.json", archICD)
+	}
+	// Mirrors the layout of a host with driver 580.105.08 and toolkit 1.14.1.
+	hostFiles := map[string]os.FileMode{icd: regular, layers: regular, egl: regular, optix: regular}
+	bind := func(src, dst string) specs.Mount {
+		return specs.Mount{
+			Destination: dst,
+			Source:      src,
+			Type:        "bind",
+			Options:     []string{"bind", "ro", "nosuid", "nodev"},
+		}
+	}
+	allMounts := []specs.Mount{bind(icd, icd), bind(layers, layers), bind(egl, egl), bind(optix, optix)}
+	graphicsEnv := []string{
+		nvidiaVisibleDevsEnv + "=0",
+		nvidiaDriverCapsEnv + "=compute,utility,graphics",
+	}
+	for _, tc := range []struct {
+		name string
+		// allowedCaps defaults to "utility,compute,video,graphics".
+		allowedCaps     string
+		noNVProxyDocker bool
+		hooks           *specs.Hooks
+		devices         []specs.LinuxDevice
+		env             []string
+		mounts          []specs.Mount
+		// files defaults to hostFiles.
+		files    map[string]os.FileMode
+		statErrs map[string]error
+		want     []specs.Mount
+	}{
+		{
+			// Kubernetes: runb -> runsc with nvproxy-docker and no hook in the spec.
+			name: "nvproxy-docker",
+			env:  graphicsEnv,
+			want: allMounts,
+		},
+		{
+			// Docker --gpus injects nvidia-container-runtime-hook.
+			name:            "prestart-hook",
+			noNVProxyDocker: true,
+			hooks:           &specs.Hooks{Prestart: []specs.Hook{{Path: "/usr/bin/nvidia-container-runtime-hook"}}},
+			env:             graphicsEnv,
+			want:            allMounts,
+		},
+		{
+			name:            "no-hook",
+			noNVProxyDocker: true,
+			env:             graphicsEnv,
+		},
+		{
+			// GKE device plugin injects /dev/nvidiactl and handles graphics files itself.
+			name:            "gke-devices",
+			noNVProxyDocker: true,
+			devices:         []specs.LinuxDevice{{Path: "/dev/nvidiactl"}},
+			env:             graphicsEnv,
+		},
+		{
+			name: "no-visible-devices",
+			env:  []string{nvidiaDriverCapsEnv + "=compute,utility,graphics"},
+		},
+		{
+			name: "visible-devices-void",
+			env:  []string{nvidiaVisibleDevsEnv + "=void", nvidiaDriverCapsEnv + "=compute,utility,graphics"},
+		},
+		{
+			name: "compute-utility",
+			env:  []string{nvidiaVisibleDevsEnv + "=0", nvidiaDriverCapsEnv + "=compute,utility"},
+		},
+		{
+			name: "default-caps",
+			env:  []string{nvidiaVisibleDevsEnv + "=0"},
+		},
+		{
+			name: "env-all",
+			env:  []string{nvidiaVisibleDevsEnv + "=0", nvidiaDriverCapsEnv + "=all"},
+			want: allMounts,
+		},
+		{
+			name:        "graphics-not-allowed",
+			allowedCaps: "utility,compute,video",
+			env:         graphicsEnv,
+		},
+		{
+			name:        "env-all-graphics-not-allowed",
+			allowedCaps: "utility,compute,video",
+			env:         []string{nvidiaVisibleDevsEnv + "=0", nvidiaDriverCapsEnv + "=all"},
+		},
+		{
+			name:  "no-host-files",
+			env:   graphicsEnv,
+			files: map[string]os.FileMode{},
+		},
+		{
+			name:  "vulkan-icd-under-usr-share",
+			env:   graphicsEnv,
+			files: map[string]os.FileMode{icdShare: regular},
+			want:  []specs.Mount{bind(icdShare, icd)},
+		},
+		{
+			// RPM driver packages may only ship nvidia_icd.<arch>.json.
+			name:  "vulkan-icd-arch-name",
+			env:   graphicsEnv,
+			files: map[string]os.FileMode{"/usr/share/" + archICD: regular},
+			want:  []specs.Mount{bind("/usr/share/"+archICD, "/etc/"+archICD)},
+		},
+		{
+			// Configs are mounted at /usr/share in the container, where the
+			// loaders look for them, wherever the host has them.
+			name:  "prefer-etc",
+			env:   graphicsEnv,
+			files: map[string]os.FileMode{eglEtc: regular, egl: regular},
+			want:  []specs.Mount{bind(eglEtc, egl)},
+		},
+		{
+			name:  "usr-local-share-before-usr-share",
+			env:   graphicsEnv,
+			files: map[string]os.FileMode{eglLocal: regular, optixLocal: regular, optix: regular},
+			want:  []specs.Mount{bind(eglLocal, egl), bind(optixLocal, optix)},
+		},
+		{
+			name:  "directory-skipped",
+			env:   graphicsEnv,
+			files: map[string]os.FileMode{icd: dir, egl: regular},
+			want:  []specs.Mount{bind(egl, egl)},
+		},
+		{
+			name:  "directory-falls-back-to-usr-share",
+			env:   graphicsEnv,
+			files: map[string]os.FileMode{icd: dir, icdShare: regular},
+			want:  []specs.Mount{bind(icdShare, icd)},
+		},
+		{
+			name:     "stat-error-falls-back-to-usr-share",
+			env:      graphicsEnv,
+			files:    map[string]os.FileMode{icdShare: regular},
+			statErrs: map[string]error{icd: unix.EACCES},
+			want:     []specs.Mount{bind(icdShare, icd)},
+		},
+		{
+			name:   "user-mount-same-destination",
+			env:    graphicsEnv,
+			mounts: []specs.Mount{{Destination: icd, Source: "/host/my_icd.json", Type: "bind"}},
+			want:   []specs.Mount{bind(layers, layers), bind(egl, egl), bind(optix, optix)},
+		},
+		{
+			// For example, a ConfigMap mounted over the whole ICD directory.
+			name:   "user-mount-parent-directory",
+			env:    graphicsEnv,
+			mounts: []specs.Mount{{Destination: "/etc/vulkan/icd.d/", Source: "/host/icd.d", Type: "bind"}},
+			want:   []specs.Mount{bind(layers, layers), bind(egl, egl), bind(optix, optix)},
+		},
+		{
+			name:   "user-mount-sibling-prefix",
+			env:    graphicsEnv,
+			mounts: []specs.Mount{{Destination: "/etc/vulkan/icd", Source: "/host/icd", Type: "bind"}},
+			want:   allMounts,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allowedCaps := tc.allowedCaps
+			if allowedCaps == "" {
+				allowedCaps = "utility,compute,video,graphics"
+			}
+			conf := config.Config{
+				NVProxyDocker:                    !tc.noNVProxyDocker,
+				NVProxyAllowedDriverCapabilities: allowedCaps,
+			}
+			spec := specs.Spec{
+				Process: &specs.Process{Env: tc.env},
+				Hooks:   tc.hooks,
+				Mounts:  tc.mounts,
+			}
+			if tc.devices != nil {
+				spec.Linux = &specs.Linux{Devices: tc.devices}
+			}
+			files := tc.files
+			if files == nil {
+				files = hostFiles
+			}
+			stat := func(path string) (os.FileInfo, error) {
+				if err, ok := tc.statErrs[path]; ok {
+					return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+				}
+				if mode, ok := files[path]; ok {
+					return fakeFileInfo{mode: mode}, nil
+				}
+				return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrNotExist}
+			}
+			got := nvproxyGraphicsMounts(&spec, &conf, stat)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("nvproxyGraphicsMounts() got:\n%+v\nwant:\n%+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRootfsUpperTarPath(t *testing.T) {
 	for _, tc := range []struct {
 		name string

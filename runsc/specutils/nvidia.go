@@ -16,8 +16,10 @@ package specutils
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -242,6 +244,119 @@ func NVProxyDriverCapsFromEnv(spec *specs.Spec, conf *config.Config) (nvconf.Dri
 		return 0, fmt.Errorf(`disallowed driver capabilities requested: "%v" (allowed "%v"), update --nvproxy-allowed-driver-capabilities to allow them`, envDriverCaps, driverCaps)
 	}
 	return envDriverCaps, nil
+}
+
+// nvproxyGraphicsFile is a host file that nvidia-container-runtime's graphics
+// modifier bind-mounts into the container for the "graphics" capability.
+// nvidia-container-cli does not handle these files, so runsc mounts them
+// itself. DRM-dependent files (GBM, Wayland, X11) are omitted since the
+// sandbox does not expose /dev/dri.
+type nvproxyGraphicsFile struct {
+	// relPath is looked up under each of nvproxyGraphicsSearchDirs.
+	relPath string
+	// containerDir is the directory under which relPath is mounted in the
+	// container: a standard loader location, wherever the host installs it.
+	containerDir string
+}
+
+// nvproxyGraphicsSearchDirs are searched in order, like the toolkit's config
+// locator (/etc followed by the default XDG_DATA_DIRS).
+var nvproxyGraphicsSearchDirs = []string{"/etc", "/usr/local/share", "/usr/share"}
+
+var nvproxyGraphicsFiles = []nvproxyGraphicsFile{
+	{relPath: "vulkan/icd.d/nvidia_icd.json", containerDir: "/etc"},
+	{relPath: nvproxyVulkanArchICD(), containerDir: "/etc"},
+	{relPath: "vulkan/icd.d/nvidia_layers.json", containerDir: "/etc"},
+	{relPath: "vulkan/implicit_layer.d/nvidia_layers.json", containerDir: "/etc"},
+	{relPath: "glvnd/egl_vendor.d/10_nvidia.json", containerDir: "/usr/share"},
+	{relPath: "nvidia/nvoptix.bin", containerDir: "/usr/share"},
+}
+
+// nvproxyVulkanArchICD returns the Vulkan ICD file name used by some RPM
+// driver packages, e.g. vulkan/icd.d/nvidia_icd.x86_64.json.
+func nvproxyVulkanArchICD() string {
+	arch := runtime.GOARCH
+	switch arch {
+	case "amd64":
+		arch = "x86_64"
+	case "arm64":
+		arch = "aarch64"
+	}
+	return "vulkan/icd.d/nvidia_icd." + arch + ".json"
+}
+
+// NVProxyGraphicsMounts returns read-only bind mounts for the NVIDIA graphics
+// configuration files (Vulkan ICD, EGL vendor, OptiX data) when the container
+// requests the "graphics" capability through nvidia-container-runtime-hook.
+// Files whose destination is already covered by a mount in spec are skipped,
+// so that user-provided files take precedence.
+func NVProxyGraphicsMounts(spec *specs.Spec, conf *config.Config) []specs.Mount {
+	return nvproxyGraphicsMounts(spec, conf, os.Stat)
+}
+
+func nvproxyGraphicsMounts(spec *specs.Spec, conf *config.Config, stat func(string) (os.FileInfo, error)) []specs.Mount {
+	if !GPUFunctionalityRequestedViaHook(spec, conf) {
+		return nil
+	}
+	// Errors are reported by nvproxySetup() when the gofer is configured.
+	caps, err := NVProxyDriverCapsFromEnv(spec, conf)
+	if err != nil || caps&nvconf.CapGraphics == 0 {
+		return nil
+	}
+	var mounts []specs.Mount
+	for _, f := range nvproxyGraphicsFiles {
+		src := findNVProxyGraphicsFile(f.relPath, stat)
+		if src == "" {
+			continue
+		}
+		dst := filepath.Join(f.containerDir, f.relPath)
+		if mountsCover(spec.Mounts, dst) || mountsCover(mounts, dst) {
+			log.Infof("nvproxy: not mounting %q, destination %q is already covered by a mount", src, dst)
+			continue
+		}
+		log.Infof("nvproxy: mounting graphics file %q at %q", src, dst)
+		mounts = append(mounts, specs.Mount{
+			Destination: dst,
+			Source:      src,
+			Type:        "bind",
+			Options:     []string{"bind", "ro", "nosuid", "nodev"},
+		})
+	}
+	return mounts
+}
+
+// findNVProxyGraphicsFile returns the first regular file named relPath under
+// nvproxyGraphicsSearchDirs, or "" if there is none.
+func findNVProxyGraphicsFile(relPath string, stat func(string) (os.FileInfo, error)) string {
+	for _, dir := range nvproxyGraphicsSearchDirs {
+		path := filepath.Join(dir, relPath)
+		fi, err := stat(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Warningf("nvproxy: skipping graphics file %q: %v", path, err)
+			}
+			continue
+		}
+		if !fi.Mode().IsRegular() {
+			log.Warningf("nvproxy: skipping graphics file %q: not a regular file (mode %v)", path, fi.Mode())
+			continue
+		}
+		return path
+	}
+	return ""
+}
+
+// mountsCover returns true if dst is the destination of one of mounts, or is
+// under one of their destinations.
+func mountsCover(mounts []specs.Mount, dst string) bool {
+	dst = filepath.Clean(dst)
+	for _, m := range mounts {
+		d := filepath.Clean(m.Destination)
+		if d == dst || strings.HasPrefix(dst, strings.TrimSuffix(d, "/")+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsLegacyCudaImage returns true if spec represents a legacy CUDA image.
