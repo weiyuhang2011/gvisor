@@ -14,9 +14,11 @@
 
 #include "test/syscalls/linux/socket_unix_non_stream.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -28,6 +30,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -36,6 +39,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -543,6 +547,136 @@ TEST_P(UnixNonStreamSocketPairTest, WriteShutdownPeerRdHupWakeup) {
     EXPECT_EQ(res.revents, POLLRDHUP);
   } else {
     EXPECT_EQ(res.ret, 0);
+  }
+}
+
+namespace {
+
+// Sends zero-length messages on fd, with write(2) or sendmsg(2), until the
+// send buffer is full. Returns the number of messages sent.
+PosixErrorOr<int> FillWithEmptyMessages(int fd, bool use_write) {
+  const int set_sndbuf = 4096;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &set_sndbuf, sizeof(set_sndbuf)));
+  int sndbuf = 0;
+  socklen_t length = sizeof(sndbuf);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &length));
+  int flags;
+  RETURN_ERROR_IF_SYSCALL_FAIL(flags = fcntl(fd, F_GETFL));
+  RETURN_ERROR_IF_SYSCALL_FAIL(fcntl(fd, F_SETFL, flags | O_NONBLOCK));
+
+  char dummy = 0;
+  struct iovec iov = {};
+  iov.iov_base = &dummy;
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  // Each message takes at least one byte of the send buffer.
+  int sent = 0;
+  for (; sent <= sndbuf; sent++) {
+    const int ret = use_write ? RetryEINTR(write)(fd, &dummy, 0)
+                              : RetryEINTR(sendmsg)(fd, &msg, 0);
+    if (ret < 0) {
+      if (errno != EAGAIN) {
+        return PosixError(errno, "send of a zero-length message");
+      }
+      break;
+    }
+    if (ret != 0) {
+      return PosixError(EINVAL, "send of a zero-length message returned " +
+                                    std::to_string(ret));
+    }
+  }
+  RETURN_ERROR_IF_SYSCALL_FAIL(fcntl(fd, F_SETFL, flags));
+  if (sent > sndbuf) {
+    return PosixError(ENOBUFS, "send buffer never filled");
+  }
+  return sent;
+}
+
+}  // namespace
+
+// Zero-length messages take send buffer space, so a sender cannot queue an
+// unbounded number of them. They add no readable bytes.
+TEST_P(UnixNonStreamSocketPairTest, ZeroLengthMessagesFillSendBuffer) {
+  for (const bool use_write : {false, true}) {
+    SCOPED_TRACE(use_write ? "write" : "sendmsg");
+    auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+    const int sent = ASSERT_NO_ERRNO_AND_VALUE(
+        FillWithEmptyMessages(sockets->second_fd(), use_write));
+    ASSERT_GT(sent, 0);
+
+    int inq = -1;
+    ASSERT_THAT(ioctl(sockets->first_fd(), FIONREAD, &inq), SyscallSucceeds());
+    EXPECT_EQ(inq, 0);
+
+    char buf = 0;
+    for (int i = 0; i < sent; i++) {
+      ASSERT_THAT(RetryEINTR(recv)(sockets->first_fd(), &buf, 1, MSG_DONTWAIT),
+                  SyscallSucceedsWithValue(0));
+    }
+    EXPECT_THAT(recv(sockets->first_fd(), &buf, 1, MSG_DONTWAIT),
+                SyscallFailsWithErrno(EAGAIN));
+  }
+}
+
+// A message that blocks on a full send buffer keeps its SCM_RIGHTS, and the
+// receiver gets them with the message.
+TEST_P(UnixNonStreamSocketPairTest, BlockedSendKeepsRights) {
+  if (GetParam().type & SOCK_NONBLOCK) {
+    GTEST_SKIP() << "sendmsg must block";
+  }
+
+  for (const int size : {0, 1}) {
+    SCOPED_TRACE(size == 0 ? "empty payload" : "one-byte payload");
+    auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+    int type;
+    socklen_t length = sizeof(type);
+    ASSERT_THAT(
+        getsockopt(sockets->first_fd(), SOL_SOCKET, SO_TYPE, &type, &length),
+        SyscallSucceeds());
+    struct sockaddr_un addr = {};
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_THAT(getsockname(sockets->first_fd(), AsSockAddr(&addr), &addr_len),
+                SyscallSucceeds());
+    // gVisor does not yet wake a sender blocked on the full queue of a bound
+    // datagram socket when the receiver drains it.
+    SKIP_IF(IsRunningOnGvisor() && type == SOCK_DGRAM &&
+            addr_len > sizeof(sa_family_t));
+    auto pair = ASSERT_NO_ERRNO_AND_VALUE(
+        UnixDomainSocketPair(SOCK_SEQPACKET).Create());
+
+    const int sent = ASSERT_NO_ERRNO_AND_VALUE(
+        FillWithEmptyMessages(sockets->second_fd(), /*use_write=*/false));
+
+    ScopedThread drainer([&] {
+      // Give sendmsg below time to block.
+      absl::SleepFor(absl::Milliseconds(100));
+      char buf = 0;
+      for (int i = 0; i < sent; i++) {
+        ASSERT_THAT(RetryEINTR(recv)(sockets->first_fd(), &buf, 1, 0),
+                    SyscallSucceedsWithValue(0));
+      }
+    });
+
+    char sent_data = 'a';
+    ASSERT_NO_FATAL_FAILURE(SendSingleFD(sockets->second_fd(),
+                                         pair->second_fd(), &sent_data, size));
+    drainer.Join();
+
+    char received_data = 0;
+    int fd = -1;
+    ASSERT_NO_FATAL_FAILURE(
+        RecvSingleFD(sockets->first_fd(), &fd, &received_data, 1, size));
+    FileDescriptor received(fd);
+    if (size > 0) {
+      EXPECT_EQ(received_data, sent_data);
+    }
+    ASSERT_NO_FATAL_FAILURE(TransferTest(received.get(), pair->first_fd()));
   }
 }
 

@@ -42,6 +42,11 @@ type queue struct {
 	used     int64
 	limit    int64
 	dataList messageList
+
+	// empty is the number of zero-length messages in dataList. Each one
+	// takes one byte of used but adds no readable bytes. Only packet queues
+	// hold them, because stream queues discard empty writes.
+	empty int64
 }
 
 // Close closes q for reading and writing. It is immediately not writable and
@@ -70,6 +75,7 @@ func (q *queue) Reset(ctx context.Context) {
 	dataList := q.dataList
 	q.dataList.Reset()
 	q.used = 0
+	q.empty = 0
 	q.mu.Unlock()
 
 	for cur := dataList.Front(); cur != nil; cur = cur.Next() {
@@ -160,13 +166,20 @@ func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 		err = syserr.ErrWouldBlock
 	}
 
-	if l > q.limit {
+	// A zero-length message takes one byte of limit. Without this, a sender
+	// could queue an unbounded number of them.
+	charge := l
+	if l == 0 {
+		charge = 1
+	}
+
+	if charge > q.limit {
 		// Message is too big to ever fit.
 		q.mu.Unlock()
 		return 0, false, syserr.ErrMessageTooLong
 	}
 
-	if l > free {
+	if charge > free {
 		// Message can't fit right now, and could not be truncated.
 		q.mu.Unlock()
 		return 0, false, syserr.ErrWouldBlock
@@ -181,7 +194,10 @@ func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 	}
 
 	notify = true
-	q.used += l
+	q.used += charge
+	if l == 0 {
+		q.empty++
+	}
 	if c.Rights != nil {
 		// `c` is passed by value, but `c.Rights` is an interface over a
 		// pointer pointing to the same `RightsControlMessage` implementation
@@ -225,7 +241,12 @@ func (q *queue) Dequeue() (e *message, notify bool, err *syserr.Error) {
 
 	e = q.dataList.Front()
 	q.dataList.Remove(e)
-	q.used -= e.Length()
+	if l := e.Length(); l == 0 {
+		q.used--
+		q.empty--
+	} else {
+		q.used -= l
+	}
 
 	notify = q.bufWritable()
 
@@ -257,7 +278,7 @@ func (q *queue) Peek() (*message, *syserr.Error) {
 func (q *queue) QueuedSize() int64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.used
+	return q.used - q.empty
 }
 
 // MaxQueueSize returns the maximum number of bytes storable in the queue.

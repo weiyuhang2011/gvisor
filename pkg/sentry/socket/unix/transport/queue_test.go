@@ -95,6 +95,8 @@ func TestEnqueueRightsOwnership(t *testing.T) {
 		wantErr         *syserr.Error
 		wantQueued      bool
 		wantTransferred bool
+		// wantUsed is queue.used after Enqueue, if wantQueued.
+		wantUsed int64
 	}{
 		{
 			name:            "whole message enqueued",
@@ -103,6 +105,7 @@ func TestEnqueueRightsOwnership(t *testing.T) {
 			wantN:           3,
 			wantQueued:      true,
 			wantTransferred: true,
+			wantUsed:        3,
 		},
 		{
 			name:            "partial enqueue",
@@ -114,6 +117,7 @@ func TestEnqueueRightsOwnership(t *testing.T) {
 			wantErr:         syserr.ErrWouldBlock,
 			wantQueued:      true,
 			wantTransferred: true,
+			wantUsed:        8,
 		},
 		{
 			name:            "empty message discarded",
@@ -121,6 +125,21 @@ func TestEnqueueRightsOwnership(t *testing.T) {
 			data:            [][]byte{{}},
 			discardEmpty:    true,
 			wantTransferred: true,
+		},
+		{
+			name:            "empty packet enqueued",
+			limit:           8,
+			data:            [][]byte{},
+			wantQueued:      true,
+			wantTransferred: true,
+			wantUsed:        1,
+		},
+		{
+			name:    "empty packet on full queue",
+			limit:   8,
+			used:    8,
+			data:    [][]byte{},
+			wantErr: syserr.ErrWouldBlock,
 		},
 		{
 			name:    "closed for send",
@@ -201,6 +220,14 @@ func TestEnqueueRightsOwnership(t *testing.T) {
 				return
 			}
 
+			if q.used != test.wantUsed {
+				t.Errorf("after Enqueue, queue.used = %d, want %d", q.used, test.wantUsed)
+			}
+			// A zero-length message takes queue space but has no readable bytes.
+			if got, want := q.QueuedSize(), test.used+test.wantN; got != want {
+				t.Errorf("after Enqueue, QueuedSize() = %d, want %d", got, want)
+			}
+
 			// Draining the queue should finally decref down to zero.
 			// In all cases, caller release + queue drain yields 0 refcount.
 			e, _, err := q.Dequeue()
@@ -210,6 +237,9 @@ func TestEnqueueRightsOwnership(t *testing.T) {
 			e.Release(nil)
 			if refcount != 0 {
 				t.Errorf("after dequeue release, refcount = %d, want 0", refcount)
+			}
+			if q.used != test.used || q.empty != 0 {
+				t.Errorf("after Dequeue, queue.used = %d, queue.empty = %d, want %d, 0", q.used, q.empty, test.used)
 			}
 		})
 	}

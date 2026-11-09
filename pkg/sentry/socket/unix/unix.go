@@ -360,11 +360,8 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	ctrl := control.New(t, s.ep)
 
 	if src.NumBytes() == 0 {
-		nInt, notify, err := s.ep.SendMsg(ctx, [][]byte{}, ctrl, nil)
-		if notify != nil {
-			notify()
-		}
-		return int64(nInt), err.ToError()
+		n, err := s.sendEmpty(ctx, ctrl, nil)
+		return n, err.ToError()
 	}
 
 	w := &EndpointWriter{
@@ -693,25 +690,32 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		}
 	}
 
-	// CopyInTo does not call w for an empty src, so send empty packets directly.
-	if src.NumBytes() == 0 && s.stype != linux.SOCK_STREAM {
-		n, notify, err := s.ep.SendMsg(t, [][]byte{}, w.Control, w.To)
-		if notify != nil {
-			notify()
+	// A zero-length stream send is a no-op. CopyInTo does not call the
+	// writer for an empty sequence, so a zero-length datagram or record
+	// has to be sent directly.
+	emptyPacket := src.NumBytes() == 0 && s.stype != linux.SOCK_STREAM
+	writeOnce := func() (int64, error) {
+		if emptyPacket {
+			n, serr := s.sendEmpty(t, w.Control, w.To)
+			return n, serr.ToError()
 		}
-		return int(n), err
+		n, err := src.CopyInTo(t, &w)
+		if w.Notify != nil {
+			w.Notify()
+		}
+		// SCM_RIGHTS go with the first bytes queued, as in
+		// net/unix/af_unix.c:unix_stream_sendmsg(). Until then, the
+		// message still owns them.
+		if n > 0 {
+			w.Control.Rights = nil
+		}
+		return n, err
 	}
 
-	n, err := src.CopyInTo(t, &w)
-	if w.Notify != nil {
-		w.Notify()
-	}
+	n, err := writeOnce()
 	if err != linuxerr.ErrWouldBlock || flags&linux.MSG_DONTWAIT != 0 {
 		return int(n), syserr.FromError(err)
 	}
-
-	// Only send SCM Rights once (see net/unix/af_unix.c:unix_stream_sendmsg).
-	w.Control.Rights = nil
 
 	// We'll have to block. Register for notification and keep trying to
 	// send all the data.
@@ -724,10 +728,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		// Shorten src to reflect bytes previously written.
 		src = src.DropFirst64(n)
 
-		n, err = src.CopyInTo(t, &w)
-		if w.Notify != nil {
-			w.Notify()
-		}
+		n, err = writeOnce()
 		total += n
 		if err != linuxerr.ErrWouldBlock {
 			break
@@ -742,6 +743,16 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	}
 
 	return int(total), syserr.FromError(err)
+}
+
+// sendEmpty sends a message with no data. IOSequence.CopyInTo does not call
+// the writer for an empty sequence, so EndpointWriter cannot send it.
+func (s *Socket) sendEmpty(ctx context.Context, c transport.ControlMessages, to transport.BoundEndpoint) (int64, *syserr.Error) {
+	n, notify, err := s.ep.SendMsg(ctx, [][]byte{}, c, to)
+	if notify != nil {
+		notify()
+	}
+	return n, err
 }
 
 // Passcred implements transport.Credentialer.Passcred.

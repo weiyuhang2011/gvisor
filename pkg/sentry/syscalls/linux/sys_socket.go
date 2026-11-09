@@ -1137,8 +1137,9 @@ func sendSingleMsg(t *kernel.Task, s socket.Socket, file *vfs.FileDescription, m
 	// Call the syscall implementation.
 	n, e := s.SendMsg(t, src, to, int(flags), haveDeadline, deadline, controlMessages)
 	err = HandleIOError(t, n != 0, e.ToError(), linuxerr.ERESTARTSYS, "sendmsg", file)
-	// Release the rights that the socket did not take. A socket that takes
-	// the rights clears them in controlMessages.
+	// Release control messages that were not sent. Rights in a sent message,
+	// zero-length or not, belong to the receiver's queue and are already
+	// cleared here.
 	if n == 0 || err != nil {
 		controlMessages.Release(t)
 	}
