@@ -386,6 +386,23 @@ func checkDeletePermissionsLocked(ctx context.Context, creds *auth.Credentials, 
 	)
 }
 
+// sameFileInode is an optional interface for Inodes of filesystems that can
+// instantiate several Inodes for one file. For example, FUSE instantiates an
+// Inode for each name of a file with hard links.
+type sameFileInode interface {
+	// SameFile returns true if the receiver and other represent one file.
+	SameFile(other Inode) bool
+}
+
+// sameFile returns true if a and b represent one file.
+func sameFile(a, b Inode) bool {
+	if a == b {
+		return true
+	}
+	s, ok := a.(sameFileInode)
+	return ok && s.SameFile(b)
+}
+
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *Filesystem) Release(ctx context.Context) {
 	root := fs.root
@@ -1050,7 +1067,7 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// Renaming a file over itself or over another hard link to the same file
 	// does nothing. This succeeds without write permission on either parent
 	// directory.
-	if (srcDir == dstDir && oldName == newName) || (dst != nil && src.inode == dst.inode) {
+	if (srcDir == dstDir && oldName == newName) || (dst != nil && sameFile(src.inode, dst.inode)) {
 		return nil
 	}
 	if fs.NoNegativeDentries {

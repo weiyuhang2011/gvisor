@@ -1201,6 +1201,29 @@ func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 	})
 }
 
+// isSameFile returns true if d and d2 are one file for rename: the same
+// dentry, or links to one non-directory file on the upper layer. As in Linux
+// overlayfs, links on lower layers are distinct files, since copy-up separates
+// them. Equal inode numbers are confirmed on the upper layer, so that a rename
+// of two different files is never skipped.
+//
+// Preconditions: fs.renameMu must be locked for writing.
+func (fs *filesystem) isSameFile(ctx context.Context, d, d2 *dentry) bool {
+	if d == d2 {
+		return true
+	}
+	if d.isDir() || d2.isDir() || !d.isCopiedUp() || !d2.isCopiedUp() ||
+		d.ino.Load() != d2.ino.Load() || d.devMajor.Load() != d2.devMajor.Load() || d.devMinor.Load() != d2.devMinor.Load() {
+		return false
+	}
+	key, ok := fs.topLayerKey(ctx, d)
+	if !ok {
+		return false
+	}
+	key2, ok := fs.topLayerKey(ctx, d2)
+	return ok && key == key2
+}
+
 // RenameAt implements vfs.FilesystemImpl.RenameAt.
 func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldParentVD vfs.VirtualDentry, oldName string, opts vfs.RenameOptions) error {
 	// Resolve newParent first to verify that it's on this Mount.
@@ -1339,11 +1362,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if oldParent == newParent && oldName == newName {
 		return nil
 	}
-	if replaced != nil && !renamed.isDir() && renamed.isCopiedUp() && replaced.isCopiedUp() &&
-		renamed.ino.Load() == replaced.ino.Load() && renamed.devMinor.Load() == replaced.devMinor.Load() && renamed.devMajor.Load() == replaced.devMajor.Load() {
-		// renamed and replaced are hard links to the same upper layer file.
-		// Hard links to the same lower layer file are distinct files in the
-		// overlay.
+	if replaced != nil && fs.isSameFile(ctx, renamed, replaced) {
 		return nil
 	}
 	if err := oldParent.checkPermissions(creds, vfs.MayWrite); err != nil {

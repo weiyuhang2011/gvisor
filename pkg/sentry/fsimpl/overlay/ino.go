@@ -597,20 +597,30 @@ func (fs *filesystem) isLayerFile(ctx context.Context, child *dentry, key layerD
 	case layerFileOther:
 		return false
 	}
-	vd := child.topLayer()
-	stat, err := fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
-		Root:  vd,
-		Start: vd,
-	}, &vfs.StatOptions{Mask: linux.STATX_INO})
-	if err != nil || stat.Mask&linux.STATX_INO == 0 {
+	got, ok := fs.topLayerKey(ctx, child)
+	if !ok {
 		return false
 	}
-	if key != (layerDevNoAndIno{layerDevNumber{stat.DevMajor, stat.DevMinor}, stat.Ino}) {
+	if key != got {
 		child.layerFileChecked.Store(layerFileOther)
 		return false
 	}
 	child.layerFileChecked.Store(layerFileSame)
 	return true
+}
+
+// topLayerKey returns the layer file of d's top layer, or false if its layer
+// does not report an inode number.
+func (fs *filesystem) topLayerKey(ctx context.Context, d *dentry) (layerDevNoAndIno, bool) {
+	vd := d.topLayer()
+	stat, err := fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
+		Root:  vd,
+		Start: vd,
+	}, &vfs.StatOptions{Mask: linux.STATX_INO})
+	if err != nil || stat.Mask&linux.STATX_INO == 0 {
+		return layerDevNoAndIno{}, false
+	}
+	return layerDevNoAndIno{layerDevNumber{stat.DevMajor, stat.DevMinor}, stat.Ino}, true
 }
 
 // refreshDirentInosLocked updates the inode numbers in fd.dirents to those that

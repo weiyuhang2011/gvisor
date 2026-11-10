@@ -209,6 +209,14 @@ func (i *inode) LandlockSlot() vfs.LandlockSlot {
 	return &i.landlock
 }
 
+// SameFile returns true if i and other represent one file. Each lookup
+// instantiates a new inode, so the names of a file with hard links have
+// separate inodes with the same node ID and generation.
+func (i *inode) SameFile(other kernfs.Inode) bool {
+	o, ok := other.(*inode)
+	return ok && o.fs == i.fs && o.nodeID == i.nodeID && o.generation == i.generation
+}
+
 // DecRef implements kernfs.Inode.DecRef.
 func (i *inode) DecRef(ctx context.Context) {
 	i.inodeRefs.DecRef(func() { i.Destroy(ctx) })

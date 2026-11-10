@@ -19,6 +19,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -1853,6 +1854,119 @@ TEST_F(FuseCheckpointTest, SentRequestMultipleCheckpoints) {
 
   ASSERT_NO_FATAL_FAILURE(ReplyGetattr(fd_.get(), unique));
   EXPECT_EQ(client->Wait(), 0);
+}
+
+// Serves a FUSE filesystem on fd whose root directory has mode 0555 and has
+// two names, "a" and "b", for one regular file. FUSE_RENAME fails with EIO, so
+// a rename fails if it reaches the server.
+void ServeSameFileRename(int fd) {
+  constexpr fuse_attr kRoot = {.ino = 1, .mode = S_IFDIR | 0555, .nlink = 2};
+  constexpr fuse_attr kFile = {.ino = 2, .mode = S_IFREG | 0644, .nlink = 2};
+  alignas(fuse_in_header) char buf[FUSE_MIN_READ_BUFFER];
+  for (;;) {
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < static_cast<ssize_t>(sizeof(fuse_in_header))) {
+      _exit(0);
+    }
+    const auto* in = reinterpret_cast<const fuse_in_header*>(buf);
+    struct {
+      fuse_out_header hdr;
+      union {
+        fuse_init_out init;
+        fuse_entry_out entry;
+        fuse_attr_out attr;
+      };
+    } out = {};
+    size_t len = 0;
+    switch (in->opcode) {
+      case FUSE_FORGET:
+        continue;
+      case FUSE_INIT:
+        out.init.major = FUSE_KERNEL_VERSION;
+        out.init.minor = FUSE_KERNEL_MINOR_VERSION;
+        len = sizeof(out.init);
+        break;
+      case FUSE_LOOKUP: {
+        const char* name = buf + sizeof(*in);
+        if (in->nodeid != FUSE_ROOT_ID ||
+            (strcmp(name, "a") != 0 && strcmp(name, "b") != 0)) {
+          out.hdr.error = -ENOENT;
+          break;
+        }
+        out.entry = {
+            .nodeid = 2, .entry_valid = 60, .attr_valid = 60, .attr = kFile};
+        len = sizeof(out.entry);
+        break;
+      }
+      case FUSE_GETATTR:
+        out.attr = {.attr_valid = 60,
+                    .attr = in->nodeid == FUSE_ROOT_ID ? kRoot : kFile};
+        len = sizeof(out.attr);
+        break;
+      case FUSE_RENAME:
+      case FUSE_RENAME2:
+        out.hdr.error = -EIO;
+        break;
+      default:
+        out.hdr.error = -ENOSYS;
+        break;
+    }
+    out.hdr.len = sizeof(out.hdr) + len;
+    out.hdr.unique = in->unique;
+    if (write(fd, &out, out.hdr.len) < 0 && errno == ENODEV) {
+      _exit(0);
+    }
+  }
+}
+
+// A rename onto the same file, through its own name or through another hard
+// link, succeeds without a request to the server and without write permission
+// on the parent directory.
+TEST(FuseTest, RenameOntoSameFileIsNoop) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // The FUSE server below is a process of this test.
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  const TempPath mnt = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const int fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+  ASSERT_THAT(fuse_fd, SyscallSucceeds());
+  const std::string opts = absl::StrFormat(
+      "fd=%d,user_id=0,group_id=0,rootmode=40000,default_permissions", fuse_fd);
+  ASSERT_THAT(mount("fuse", mnt.path().c_str(), "fuse", MS_NODEV | MS_NOSUID,
+                    opts.c_str()),
+              SyscallSucceeds());
+  const pid_t server = fork();
+  if (server == 0) {
+    ServeSameFileRename(fuse_fd);
+  }
+  close(fuse_fd);
+  ASSERT_THAT(server, SyscallSucceeds());
+  auto cleanup = Cleanup([&] {
+    kill(server, SIGKILL);
+    waitpid(server, nullptr, 0);
+    umount2(mnt.path().c_str(), MNT_DETACH);
+  });
+
+  const std::string a = JoinPath(mnt.path(), "a");
+  const std::string b = JoinPath(mnt.path(), "b");
+  EXPECT_THAT(rename(a.c_str(), b.c_str()), SyscallSucceeds());
+
+  const pid_t child = fork();
+  if (child == 0) {
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+    TEST_PCHECK(rename(a.c_str(), a.c_str()) == 0);
+    TEST_PCHECK(rename(a.c_str(), b.c_str()) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "status " << status;
 }
 
 }  // namespace

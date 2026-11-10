@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <string>
@@ -94,6 +95,68 @@ TEST(RenameTest, FileToSelf) {
 TEST(RenameTest, DirectoryToSelf) {
   auto f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   EXPECT_THAT(rename(f.path().c_str(), f.path().c_str()), SyscallSucceeds());
+}
+
+TEST(RenameTest, NonEmptyDirectoryToSelf) {
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  auto subdir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  EXPECT_THAT(rename(dir.path().c_str(), dir.path().c_str()),
+              SyscallSucceeds());
+  EXPECT_THAT(Exists(f.path()), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(subdir.path()), IsPosixErrorOkAndHolds(true));
+}
+
+// Renaming a file onto itself succeeds before the parent's write permission is
+// checked.
+TEST(RenameTest, ToSelfWhenParentNotWritable) {
+  // Drop capabilities that allow us to override file and directory permissions.
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto subdir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  auto subdir_file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(subdir.path()));
+  auto f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0555), SyscallSucceeds());
+  Cleanup restore_mode([&] { chmod(dir.path().c_str(), 0755); });
+
+  EXPECT_THAT(rename(subdir.path().c_str(), subdir.path().c_str()),
+              SyscallSucceeds());
+  EXPECT_THAT(rename(f.path().c_str(), f.path().c_str()), SyscallSucceeds());
+  std::string const newpath = NewTempAbsPathInDir(dir.path());
+  EXPECT_THAT(rename(f.path().c_str(), newpath.c_str()),
+              SyscallFailsWithErrno(EACCES));
+}
+
+// Renaming a file onto another link to it does nothing.
+TEST(RenameTest, FileToHardLink) {
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  std::string const link_path = NewTempAbsPathInDir(dir.path());
+  ASSERT_THAT(link(f.path().c_str(), link_path.c_str()), SyscallSucceeds());
+  Cleanup unlink_link([&] { unlink(link_path.c_str()); });
+
+  EXPECT_THAT(rename(f.path().c_str(), link_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(f.path()), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(link_path), IsPosixErrorOkAndHolds(true));
+  struct stat st;
+  ASSERT_THAT(stat(link_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 2);
+
+  // The same holds across directories.
+  auto dir2 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  std::string const link_path2 = NewTempAbsPathInDir(dir2.path());
+  ASSERT_THAT(link(f.path().c_str(), link_path2.c_str()), SyscallSucceeds());
+  Cleanup unlink_link2([&] { unlink(link_path2.c_str()); });
+  ASSERT_THAT(chmod(dir.path().c_str(), 0555), SyscallSucceeds());
+  Cleanup restore_mode([&] { chmod(dir.path().c_str(), 0755); });
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+  EXPECT_THAT(rename(link_path2.c_str(), f.path().c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(f.path()), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(link_path2), IsPosixErrorOkAndHolds(true));
 }
 
 TEST(RenameTest, FileToSameDirectory) {
@@ -468,18 +531,17 @@ TEST(RenameTest, SysfsPathEndingWithDots) {
               SyscallFailsWithErrno(EBUSY));
 }
 
-TEST(RenameTest, SysfsFileToSelf) {
-  // If a non-root user tries to rename inside /sys then we get EPERM.
+TEST(RenameTest, SysfsRenameToSelf) {
   SKIP_IF(geteuid() != 0);
-  std::string const path = "/sys/devices/system/cpu/online";
-  EXPECT_THAT(rename(path.c_str(), path.c_str()), SyscallSucceeds());
-}
-
-TEST(RenameTest, SysfsDirectoryToSelf) {
-  // If a non-root user tries to rename inside /sys then we get EPERM.
-  SKIP_IF(geteuid() != 0);
-  std::string const path = "/sys/devices";
-  EXPECT_THAT(rename(path.c_str(), path.c_str()), SyscallSucceeds());
+  for (const char* path : {"/sys/devices", "/sys/devices/system/cpu/online"}) {
+    struct statvfs st = {};
+    ASSERT_THAT(statvfs(path, &st), SyscallSucceeds());
+    if (st.f_flag & ST_RDONLY) {
+      EXPECT_THAT(rename(path, path), SyscallFailsWithErrno(EROFS));
+    } else {
+      EXPECT_THAT(rename(path, path), SyscallSucceeds());
+    }
+  }
 }
 
 TEST(Renameat2Test, NoReplaceSuccess) {
