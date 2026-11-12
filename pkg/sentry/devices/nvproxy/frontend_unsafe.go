@@ -512,6 +512,12 @@ func ctrlClientSystemGetP2PCapsV550(fi *frontendIoctlState, ioctlParams *nvgpu.N
 }
 
 func rmAllocInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, allocParams *Params, isNVOS64 bool, addObjLocked func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params)) (uintptr, error) {
+	return rmAllocInvokeLockClients(fi, ioctlParams, allocParams, isNVOS64, lockAllocClient, addObjLocked)
+}
+
+// rmAllocInvokeLockClients is rmAllocInvoke with a caller-provided
+// allocClientLocker, for allocations whose parameters refer to other clients.
+func rmAllocInvokeLockClients[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, allocParams *Params, isNVOS64 bool, lockClients allocClientLocker, addObjLocked func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params)) (uintptr, error) {
 	defer runtime.KeepAlive(allocParams) // since we convert to non-pointer-typed P64
 
 	// Temporarily replace application pointers with sentry pointers.
@@ -526,17 +532,11 @@ func rmAllocInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64
 	}
 	ioctlParams.PAllocParms = p64FromPtr(unsafe.Pointer(allocParams))
 
-	var (
-		client *rootClient
-		unlock = func() {}
-	)
-	if !ioctlParams.HClass.IsRootClient() {
-		client, unlock = fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
-		if client == nil {
-			ioctlParams.PAllocParms = origPAllocParms
-			ioctlParams.PRightsRequested = origPRightsRequested
-			return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
-		}
+	client, unlock, status := lockClients(fi, ioctlParams)
+	if status != nvgpu.NV_OK {
+		ioctlParams.PAllocParms = origPAllocParms
+		ioctlParams.PRightsRequested = origPRightsRequested
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, status)
 	}
 	// Invoke the driver ioctl and restore application pointers. We always pass
 	// NVOS64Parameters to the driver even if !isNVOS64, as this is handled

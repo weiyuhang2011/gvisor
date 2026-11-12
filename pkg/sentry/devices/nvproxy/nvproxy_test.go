@@ -18,9 +18,11 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -324,6 +326,81 @@ func TestHandlers(t *testing.T) {
 			&uvmIoctlState{nvp: capUtilityNVP},
 		)
 	})
+}
+
+// TestLockProfilerDeviceClients verifies that MAXWELL_PROFILER_DEVICE may only
+// target clients of the same sandbox, and that no client stays locked.
+func TestLockProfilerDeviceClients(t *testing.T) {
+	newClient := func(h uint32) *rootClient {
+		c := &rootClient{resources: make(map[nvgpu.Handle]*object)}
+		c.handle = nvgpu.Handle{Val: h}
+		return c
+	}
+	const unknown = 0xc1d0dead
+	root := newClient(0xc1d00002)
+	// sibling's handle is lower than root's, so it is locked first.
+	sibling := newClient(0xc1d00001)
+	released := newClient(0xc1d00003)
+	released.released = true
+	nvp := &nvproxy{clients: make(map[nvgpu.Handle]*rootClient)}
+	for _, c := range []*rootClient{root, sibling, released} {
+		nvp.clients[c.handle] = c
+	}
+	fi := &frontendIoctlState{
+		fd:  &frontendFD{dev: &frontendDevice{nvp: nvp}},
+		ctx: context.Background(),
+	}
+	for _, tc := range []struct {
+		name       string
+		hRoot      uint32
+		hTarget    uint32
+		wantStatus uint32
+	}{
+		{"no target", root.handle.Val, nvgpu.NV01_NULL_OBJECT, nvgpu.NV_OK},
+		{"target is the allocating client", root.handle.Val, root.handle.Val, nvgpu.NV_OK},
+		{"target is another client of the sandbox", root.handle.Val, sibling.handle.Val, nvgpu.NV_OK},
+		{"target is unknown", root.handle.Val, unknown, nvgpu.NV_ERR_INVALID_CLIENT},
+		{"target is released", root.handle.Val, released.handle.Val, nvgpu.NV_ERR_INVALID_CLIENT},
+		{"allocating client is unknown", unknown, sibling.handle.Val, nvgpu.NV_ERR_INVALID_CLIENT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ioctlParams := &nvgpu.NVOS64_PARAMETERS{
+				HRoot:  nvgpu.Handle{Val: tc.hRoot},
+				HClass: nvgpu.MAXWELL_PROFILER_DEVICE,
+			}
+			client, unlock, status := lockProfilerDeviceClients(fi, ioctlParams, nvgpu.Handle{Val: tc.hTarget})
+			if status != tc.wantStatus {
+				t.Fatalf("got status %#x, want %#x", status, tc.wantStatus)
+			}
+			if status == nvgpu.NV_OK {
+				if client != root {
+					t.Errorf("got a client other than the allocating client")
+				}
+				unlock()
+			} else if client != nil || unlock != nil {
+				t.Errorf("got a non-nil client or unlock function on failure")
+			}
+			for _, c := range []*rootClient{root, sibling, released} {
+				expectUnlocked(t, c)
+			}
+		})
+	}
+}
+
+// expectUnlocked fails the test if c.objsMu cannot be acquired.
+func expectUnlocked(t *testing.T, c *rootClient) {
+	t.Helper()
+	acquired := make(chan struct{})
+	go func() {
+		c.objsMu.Lock()
+		close(acquired)
+		c.objsMu.Unlock()
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(10 * time.Second):
+		t.Errorf("client %#x is still locked", c.handle.Val)
+	}
 }
 
 // TestFilterCapabilities loosely verifies that the seccomp filters have the

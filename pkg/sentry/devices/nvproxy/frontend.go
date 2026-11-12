@@ -1528,6 +1528,66 @@ func rmAllocNoParams(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETER
 	return rmAllocInvoke[byte](fi, ioctlParams, nil, isNVOS64, addSimpleObjDepParentLocked)
 }
 
+// allocClientLocker locks the clients involved in an allocation. It returns
+// the client that the allocation is made under (nil when allocating a root
+// client) and a function that unlocks all locked clients, or a status other
+// than NV_OK to fail the allocation without invoking the driver.
+type allocClientLocker func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS) (*rootClient, func(), uint32)
+
+// lockAllocClient implements allocClientLocker for allocations that refer to
+// no client other than ioctlParams.HRoot.
+func lockAllocClient(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS) (*rootClient, func(), uint32) {
+	if ioctlParams.HClass.IsRootClient() {
+		return nil, func() {}, nvgpu.NV_OK
+	}
+	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
+	if client == nil {
+		return nil, nil, nvgpu.NV_ERR_INVALID_CLIENT
+	}
+	return client, unlock, nvgpu.NV_OK
+}
+
+// rmAllocProfilerDevice handles MAXWELL_PROFILER_DEVICE allocation.
+func rmAllocProfilerDevice(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	if ioctlParams.PAllocParms == 0 {
+		return rmAllocInvoke[nvgpu.NVB2CC_ALLOC_PARAMETERS](fi, ioctlParams, nil, isNVOS64, addSimpleObjDepParentLocked)
+	}
+	var allocParams nvgpu.NVB2CC_ALLOC_PARAMETERS
+	// As in rmAllocSimpleParams(), ioctlParams.ParamsSize needs no validation.
+	if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+		return 0, err
+	}
+	lockClients := func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS) (*rootClient, func(), uint32) {
+		return lockProfilerDeviceClients(fi, ioctlParams, allocParams.HClientTarget)
+	}
+	n, err := rmAllocInvokeLockClients(fi, ioctlParams, &allocParams, isNVOS64, lockClients, addSimpleObjDepParentLocked)
+	if err != nil {
+		return n, err
+	}
+	if _, err := allocParams.CopyOut(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// lockProfilerDeviceClients implements allocClientLocker for
+// MAXWELL_PROFILER_DEVICE, whose hClientTarget names the client owning the
+// context to profile. The driver only checks that it shares the caller's EUID
+// or PID (not at all for admins), which other sandboxes on the host typically
+// do, so require it to be a client of this sandbox and keep it locked until
+// the driver has resolved it. Compare
+// src/nvidia/src/kernel/gpu/hwpm/profiler_v2/kern_profiler_v2.c:profilerDevConstruct_IMPL().
+func lockProfilerDeviceClients(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, hClientTarget nvgpu.Handle) (*rootClient, func(), uint32) {
+	if hClientTarget.Val == nvgpu.NV01_NULL_OBJECT {
+		return lockAllocClient(fi, ioctlParams)
+	}
+	client, _, unlock := fi.fd.dev.nvp.getClientsWithLock(fi.ctx, ioctlParams.HRoot, hClientTarget)
+	if client == nil {
+		return nil, nil, nvgpu.NV_ERR_INVALID_CLIENT
+	}
+	return client, unlock, nvgpu.NV_OK
+}
+
 // rmAllocEventBuffer handles NV_EVENT_BUFFER allocation.
 func rmAllocEventBuffer(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
 	var allocParams nvgpu.NV_EVENT_BUFFER_ALLOC_PARAMETERS
