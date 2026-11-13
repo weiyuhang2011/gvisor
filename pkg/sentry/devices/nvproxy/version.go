@@ -371,6 +371,7 @@ func Init() {
 					nvgpu.NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE:                           ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_NVLINK_GET_L1_THRESHOLD:                          ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_PERF_BOOST:                                       ctrlHandler(rmControlSimple, compUtil),
+					nvgpu.NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL:                       ctrlHandler(ctrlPerfRatedTDPSetControl[nvgpu.NV2080_CTRL_PERF_RATED_TDP_CONTROL_PARAMS], nvconf.CapProfiling),
 					nvgpu.NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2:          ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO:                             ctrlHandler(rmControlSimple, compUtil),
 					nvgpu.NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS:                     ctrlHandler(rmControlSimple, compUtil),
@@ -742,6 +743,7 @@ func Init() {
 							nvgpu.NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE:                           simpleIoctlInfo("NV2080_CTRL_CMD_NVLINK_GET_POWER_STATE", "NV2080_CTRL_NVLINK_GET_POWER_STATE_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_NVLINK_GET_L1_THRESHOLD:                          simpleIoctlInfo("NV2080_CTRL_CMD_NVLINK_GET_L1_THRESHOLD", "NV2080_CTRL_NVLINK_GET_L1_THRESHOLD_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_PERF_BOOST:                                       simpleIoctlInfo("NV2080_CTRL_CMD_PERF_BOOST", "NV2080_CTRL_PERF_BOOST_PARAMS"),
+							nvgpu.NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL:                       ioctlInfo("NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL", nvgpu.NV2080_CTRL_PERF_RATED_TDP_CONTROL_PARAMS{}),
 							nvgpu.NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2:          simpleIoctlInfo("NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2", "NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO:                             simpleIoctlInfo("NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO", "NV2080_CTRL_RC_GET_WATCHDOG_INFO_PARAMS"),
 							nvgpu.NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS:                     simpleIoctlInfo("NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS"), // No params.
@@ -1121,6 +1123,7 @@ func Init() {
 			abi.controlCmd[nvgpu.NVB0CC_CTRL_CMD_GET_HS_CREDITS_MAPPING] = ctrlHandler(rmControlSimple, nvconf.CapProfiling)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO] = ctrlHandler(rmControlSimple, compUtil)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS] = ctrlHandler(rmControlSimple, compUtil)
+			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL] = ctrlHandler(ctrlPerfRatedTDPSetControl[nvgpu.NV2080_CTRL_PERF_RATED_TDP_CONTROL_PARAMS_V560], nvconf.CapProfiling)
 			prevGetInfo := abi.getInfo
 			abi.getInfo = func() *DriverABIInfo {
 				info := prevGetInfo()
@@ -1139,6 +1142,7 @@ func Init() {
 				info.ControlInfos[nvgpu.NVB0CC_CTRL_CMD_GET_HS_CREDITS_MAPPING] = simpleIoctlInfo("NVB0CC_CTRL_CMD_GET_HS_CREDITS_MAPPING", "NVB0CC_CTRL_GET_HS_CREDITS_POOL_MAPPING_PARAMS")
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO] = simpleIoctlInfo("NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO", "NV2080_CTRL_CE_GET_LCE_SHIM_INFO_PARAMS")
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS] = simpleIoctlInfo("NV2080_CTRL_CMD_NVLINK_GET_SUPPORTED_COUNTERS", "NV2080_CTRL_NVLINK_GET_SUPPORTED_COUNTERS_PARAMS")
+				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL] = ioctlInfoWithStructName("NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL", nvgpu.NV2080_CTRL_PERF_RATED_TDP_CONTROL_PARAMS_V560{}, "NV2080_CTRL_PERF_RATED_TDP_CONTROL_PARAMS")
 				return info
 			}
 			return abi
