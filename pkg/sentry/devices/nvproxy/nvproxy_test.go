@@ -403,8 +403,8 @@ func expectUnlocked(t *testing.T, c *rootClient) {
 	}
 }
 
-// TestRatedTDPControlAllowed verifies that only the clock-lock settings used by
-// profilers are forwarded to the driver, with both parameter layouts.
+// TestRatedTDPControlAllowed verifies that only locking to boost clocks and
+// releasing a lock are forwarded to the driver, with both parameter layouts.
 func TestRatedTDPControlAllowed(t *testing.T) {
 	const (
 		clientRM      = 0
@@ -423,7 +423,7 @@ func TestRatedTDPControlAllowed(t *testing.T) {
 		client, input, vpstateType uint32
 		want                       bool
 	}{
-		{"lock to base clocks", clientProfile, actionLock, vpstateBase, true},
+		{"lock to base clocks", clientProfile, actionLock, vpstateBase, false},
 		{"lock to boost clocks", clientProfile, actionLock, vpstateBoost, true},
 		{"reset to default", clientProfile, actionDefault, vpstateBase, true},
 		{"force exceed", clientProfile, actionExceed, vpstateBase, false},

@@ -1334,10 +1334,10 @@ func ctrlRegisterVASpace(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAM
 }
 
 // ctrlPerfRatedTDPSetControl handles NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL,
-// which profilers use to lock GPU clocks. The lock applies to the whole GPU
-// and outlives the client that set it, so only allow the settings that
-// profilers use; a lock left behind by a sandbox can then always be cleared by
-// setting the profiler client back to the default action.
+// which profilers use to lock GPU clocks. The lock applies to the whole GPU and
+// outlives the client that set it, so only forward the settings in
+// ratedTDPControlAllowed; a leftover lock can always be cleared by setting the
+// profiler client back to the default action.
 func ctrlPerfRatedTDPSetControl[Params any, PtrParams hasRatedTDPControlPtr[Params]](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
 	var ctrlParamsValue Params
 	ctrlParams := PtrParams(&ctrlParamsValue)
@@ -1361,21 +1361,21 @@ func ctrlPerfRatedTDPSetControl[Params any, PtrParams hasRatedTDPControlPtr[Para
 	return n, nil
 }
 
-// ratedTDPControlAllowed returns true if the request sets the profiler client
-// of the RATED_TDP arbitration to locked or default clocks, as Nsight Compute
-// does for all of its --clock-control modes.
+// ratedTDPControlAllowed lets the profiler client lock GPU clocks to boost and
+// release a lock, but rejects locking to base clocks: a base lock left behind
+// by a killed profiler would hold later workloads on the GPU at base clocks,
+// while a boost lock only raises idle power. Pre-560 drivers have no
+// vPstateType and only lock base, so this rejects all locking there.
 func ratedTDPControlAllowed(client, input, vPstateType uint32) bool {
 	if client != nvgpu.NV2080_CTRL_PERF_RATED_TDP_CLIENT_PROFILE {
 		return false
 	}
 	switch input {
-	case nvgpu.NV2080_CTRL_PERF_RATED_TDP_ACTION_DEFAULT, nvgpu.NV2080_CTRL_PERF_RATED_TDP_ACTION_FORCE_LOCK:
-	default:
-		return false
-	}
-	switch vPstateType {
-	case nvgpu.NV2080_CTRL_PERF_VPSTATE_RATED_TDP, nvgpu.NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST:
+	case nvgpu.NV2080_CTRL_PERF_RATED_TDP_ACTION_DEFAULT:
+		// Releasing a lock is always allowed, so any lock can be cleared.
 		return true
+	case nvgpu.NV2080_CTRL_PERF_RATED_TDP_ACTION_FORCE_LOCK:
+		return vPstateType == nvgpu.NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST
 	default:
 		return false
 	}
