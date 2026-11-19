@@ -229,6 +229,7 @@ type Boot struct {
 	// nvidiaDriverVersion is the Nvidia driver ABI version to use, or "latest"
 	// for the newest supported one.
 	nvidiaDriverVersion string
+	nvProfilingFD       int
 
 	// These correspond to fields in nvconf.HostSettings, which is not used
 	// here because nvconf.HostSettings.FabricIMEXManagementDevMinor in
@@ -324,6 +325,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&b.profilingMetricsLossy, "profiling-metrics-fd-lossy", false, "if true, treat the sentry profiling metrics FD as lossy and write a checksum to it.")
 
 	// Nvidia driver properties.
+	f.IntVar(&b.nvProfilingFD, "nvprofiling-fd", -1, "FD of the connection to the runsc-nvprofiler of this sandbox")
 	f.StringVar(&b.nvidiaDriverVersion, "nvidia-driver-version", "", "Nvidia driver ABI version to use, or 'latest' for the newest supported one")
 	f.StringVar(&b.procDriverNvidiaParams, "nvidia-host-params", "", "value of /proc/driver/nvidia/params on the host")
 	f.Int64Var(&b.nvidiaFabricIMEXManagementDevMinor, "nvidia-fabric-imex-mgmt-minor", -1, "DeviceFileMinor in /proc/driver/nvidia/capabilities/fabric-imex-mgmt on the host")
@@ -693,6 +695,10 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		nftables.EnableNFTables()
 	}
 
+	var profilingClient *nvproxy.ProfilingClient
+	if b.nvProfilingFD >= 0 {
+		profilingClient = nvproxy.NewProfilingClient(b.nvProfilingFD)
+	}
 	var nvidiaDriverVersion nvconf.DriverVersion
 	if b.nvidiaDriverVersion == "latest" {
 		nvproxy.Init()
@@ -753,6 +759,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		SinkFDs:             b.sinkFDs.GetArray(),
 		ProfileOpts:         profile.MakeOpts(&b.profileFDs, conf.ProfileGCInterval),
 		NvidiaDriverVersion: nvidiaDriverVersion,
+		NVProfiling:         profilingClient,
 		NvidiaHostSettings: &nvconf.HostSettings{
 			ProcDriverNvidiaParams:       b.procDriverNvidiaParams,
 			HaveFabricIMEXManagement:     b.nvidiaFabricIMEXManagementDevMinor >= 0,

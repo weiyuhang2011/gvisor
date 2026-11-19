@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/fdcollector"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/pipefs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -212,6 +213,12 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 // Save saves the running system with the given options. If saveOpts.Resume is
 // true, the caller must call PostResume afterwards.
 func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
+	// Check before preSave changes the state of applications.
+	release, err := nvproxy.HoldProfilersForSave(k.VFS())
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := preSave(k, saveOpts, execOpts); err != nil {
 		return err
 	}

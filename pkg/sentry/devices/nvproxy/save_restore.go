@@ -33,6 +33,10 @@ type saveRestoreGoogleContextID int
 const (
 	// CtxDeviceRemapping is a Context.Value key for a DeviceRemapping.
 	CtxDeviceRemapping saveRestoreGoogleContextID = iota
+
+	// CtxProfilingClient is a Context.Value key for the *ProfilingClient of
+	// the restored sandbox.
+	CtxProfilingClient
 )
 
 // DeviceRemappingFromContext returns the DeviceRemapping associated with ctx,
@@ -54,6 +58,59 @@ func AnyFrontendDevicesOpen(vfsObj *vfs.VirtualFilesystem) bool {
 	nvp.fdsMu.Lock()
 	defer nvp.fdsMu.Unlock()
 	return len(nvp.frontendFDs) != 0
+}
+
+// HoldProfilersForSave returns an error while a profiler allocated through
+// runsc-nvprofiler exists. Restore would allocate it again without
+// CAP_PERFMON, and the profiling session could not continue anyway.
+// Otherwise, requests to runsc-nvprofiler fail until release is called, so
+// that no such profiler is allocated before the save ends.
+func HoldProfilersForSave(vfsObj *vfs.VirtualFilesystem) (release func(), err error) {
+	nvp := nvproxyFromVFS(vfsObj)
+	if nvp == nil || nvp.profiling == nil {
+		return func() {}, nil
+	}
+	return nvp.holdProfilersForSave()
+}
+
+func (nvp *nvproxy) holdProfilersForSave() (func(), error) {
+	p := nvp.profiling
+	p.setSaving(true)
+	// Lock clients one at a time; rootClient.objsMu is ordered before
+	// nvp.clientsMu. An allocation that got its reply before setSaving adds
+	// the profiler before it unlocks the client.
+	nvp.clientsMu.RLock()
+	clients := make([]*rootClient, 0, len(nvp.clients))
+	for _, client := range nvp.clients {
+		clients = append(clients, client)
+	}
+	nvp.clientsMu.RUnlock()
+	for _, client := range clients {
+		client.objsMu.Lock()
+		found := hasProfilerFromNVProfiler(nvp, client)
+		client.objsMu.Unlock()
+		if found {
+			p.setSaving(false)
+			return nil, fmt.Errorf("checkpoint is unsupported while GPU profiling is in progress")
+		}
+	}
+	return func() { p.setSaving(false) }, nil
+}
+
+// hasProfilerFromNVProfiler returns true if client has a profiler that
+// runsc-nvprofiler allocated.
+//
+// Preconditions: client.objsMu is locked, or the sandbox is paused.
+func hasProfilerFromNVProfiler(nvp *nvproxy, client *rootClient) bool {
+	if nvp.profiling == nil {
+		return false
+	}
+	for _, obj := range client.resources {
+		if obj.class == nvgpu.MAXWELL_PROFILER_DEVICE {
+			return true
+		}
+	}
+	return false
 }
 
 // DeviceRemapID identifies a device for remapping across save/restore.
@@ -177,6 +234,11 @@ func (nvp *nvproxy) beforeSave() {
 	// No need to hold any locks since the sandbox is paused.
 	// This avoids lock inversion between nvp.clientsMu and rootClient.objsMu.
 	for _, client := range nvp.clients {
+		// Only a save that did not call HoldProfilersForSave can get here
+		// with such a profiler.
+		if hasProfilerFromNVProfiler(nvp, client) {
+			panic(fmt.Sprintf("nvproxy: client %v has a profiler allocated by runsc-nvprofiler, which is not restorable", client.handle))
+		}
 		for _, obj := range client.resources {
 			if _, ok := obj.impl.(restorableObjectImpl); !ok {
 				panic(fmt.Sprintf("nvproxy: object handle %v:%v (class %v, type %T) is not restorable", client.handle, obj.handle, obj.class, obj.impl))
@@ -193,6 +255,9 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 		panic(fmt.Sprintf("driver version %q not found in abis map", nvp.version))
 	}
 	nvp.abi = abiEntry.cons()
+	if p, ok := ctx.Value(CtxProfilingClient).(*ProfilingClient); ok {
+		nvp.profiling = p
+	}
 	if dr := DeviceRemappingFromContext(ctx); dr != nil {
 		// Remap frontendFDs to their new frontendDevices.
 		// frontendFD.vfsfd.VirtualDentry() will still point to the original

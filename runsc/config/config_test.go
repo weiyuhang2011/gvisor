@@ -767,6 +767,34 @@ func TestOverrideDisabled(t *testing.T) {
 	}
 }
 
+// TestOverrideNVProxyProfiling checks that GPU profiling is disabled by default,
+// and that a pod annotation can enable it only where the runtime allows flag
+// overrides.
+func TestOverrideNVProxyProfiling(t *testing.T) {
+	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(testFlags)
+	c, err := NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.NVProxyProfiling != NVProxyProfilingDisable {
+		t.Fatalf("nvproxy-profiling defaults to %q, want %q", c.NVProxyProfiling, NVProxyProfilingDisable)
+	}
+	if err := c.Override(testFlags, "nvproxy-profiling", "enable", false); err == nil || c.NVProxyProfiling != NVProxyProfilingDisable {
+		t.Errorf("Override(nvproxy-profiling) without allow-flag-override = %v, mode %q; want an error", err, c.NVProxyProfiling)
+	}
+	c.AllowFlagOverride = true
+	if err := c.Override(testFlags, "nvproxy-profiling", "true", false); err == nil {
+		t.Errorf("Override(nvproxy-profiling, true) succeeded, want an error")
+	}
+	if err := c.Override(testFlags, "nvproxy-profiling", "enable", false); err != nil || c.NVProxyProfiling != NVProxyProfilingEnable {
+		t.Errorf("Override(nvproxy-profiling) with allow-flag-override = %v, mode %q; want %q", err, c.NVProxyProfiling, NVProxyProfilingEnable)
+	}
+	if flags := c.ToFlags(); !slices.Contains(flags, "--nvproxy-profiling=enable") {
+		t.Errorf("ToFlags() = %v, want --nvproxy-profiling=enable", flags)
+	}
+}
+
 func TestOverrideError(t *testing.T) {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
 	RegisterFlags(testFlags)

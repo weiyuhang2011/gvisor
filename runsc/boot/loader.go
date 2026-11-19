@@ -145,6 +145,8 @@ type containerInfo struct {
 	// for bind mounts in Spec.Mounts (in the same order).
 	goferMountConfs []specutils.GoferMountConf
 
+	nvProfiling *nvproxy.ProfilingClient
+
 	// nvidiaHostSettings holds information on the Nvidia GPU driver.
 	nvidiaHostSettings *nvconf.HostSettings
 
@@ -577,6 +579,7 @@ type Args struct {
 	// communicating with NVIDIA devices on the host.
 	NvidiaDriverVersion nvconf.DriverVersion
 	NvidiaHostSettings  *nvconf.HostSettings
+	NVProfiling         *nvproxy.ProfilingClient
 	// HostTHP contains host transparent hugepage settings.
 	HostTHP HostTHP
 	// SaveFDs are FDs used for user-triggered checkpoint saving.
@@ -786,6 +789,7 @@ func New(args Args) (*Loader, error) {
 		spec:               args.Spec,
 		goferMountConfs:    args.GoferMountConfs,
 		nvidiaHostSettings: args.NvidiaHostSettings,
+		nvProfiling:        args.NVProfiling,
 		applicationCores:   args.NumCPU,
 	}
 
@@ -1197,6 +1201,9 @@ func createProcessArgs(id string, spec *specs.Spec, conf *config.Config, creds *
 // +checklocksexclude:l.mu
 // +checklocksexclude:l.k.fsSaveMu
 func (l *Loader) Destroy() {
+	if l.root.nvProfiling != nil {
+		defer l.root.nvProfiling.Close()
+	}
 	l.noRootContainer.stop()
 	if l.stopSignalForwarding != nil {
 		l.stopSignalForwarding()

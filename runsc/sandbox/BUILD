@@ -12,6 +12,7 @@ go_library(
         "network.go",
         "network_unsafe.go",
         "no_xdp.go",
+        "nvprofiling.go",
         "passt.go",
         "sandbox.go",
         "xdp.go",
@@ -76,6 +77,7 @@ go_test(
     srcs = [
         "metrics_test.go",
         "network_test.go",
+        "nvprofiling_test.go",
         "passt_test.go",
         "sandbox_test.go",
     ],

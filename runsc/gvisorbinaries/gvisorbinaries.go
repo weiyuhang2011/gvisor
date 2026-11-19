@@ -66,6 +66,7 @@ import (
 const (
 	metricServerName            = "runsc-metric-server"
 	checkpointGoferName         = "checkpointgofer"
+	nvProfilerName              = "runsc-nvprofiler"
 	netgoferName                = "runsc-netgofer"
 	gvisorSentryName            = "gvisor_sentry"
 	gvisorSentryPluginStackName = "gvisor_sentry_plugin_stack"
@@ -206,6 +207,8 @@ var (
 	MetricServer = Binary{Name: metricServerName}
 	// CheckpointGofer is the checkpoint gofer sidecar binary.
 	CheckpointGofer = Binary{Name: checkpointGoferName}
+	// NVProfiler is the runsc-nvprofiler sidecar binary for GPU profiling.
+	NVProfiler = Binary{Name: nvProfilerName}
 	// Netgofer is the netgofer sidecar binary.
 	Netgofer = Binary{Name: netgoferName}
 	// GvisorSentry is the sentry (kernel) sidecar binary.
@@ -225,7 +228,7 @@ var (
 )
 
 // All lists every sidecar present in a standard installation.
-var All = []*Binary{&MetricServer, &CheckpointGofer, &Netgofer, &GvisorSentry, &GvisorSentryPrewarmer, &FDParking, &ProcUmounter}
+var All = []*Binary{&MetricServer, &CheckpointGofer, &NVProfiler, &Netgofer, &GvisorSentry, &GvisorSentryPrewarmer, &FDParking, &ProcUmounter}
 
 // Options is the set of options used to execute a sidecar binary.
 type Options struct {

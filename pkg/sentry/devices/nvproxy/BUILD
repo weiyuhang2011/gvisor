@@ -58,6 +58,7 @@ go_library(
         "objs_mutex.go",
         "open_only.go",
         "procfs.go",
+        "profiling.go",
         "save_restore.go",
         "save_restore_unsafe.go",
         "seccomp_filters.go",
@@ -94,6 +95,7 @@ go_library(
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/memmap",
         "//pkg/sentry/mm",
+        "//pkg/sentry/devices/nvproxy/nvprofiling",
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/sync/locking",
@@ -105,7 +107,10 @@ go_library(
 
 go_test(
     name = "nvproxy_test",
-    srcs = ["nvproxy_test.go"],
+    srcs = [
+        "nvproxy_test.go",
+        "profiling_test.go",
+    ],
     embed = [":nvproxy"],
     deps = [
         "//pkg/abi/nvgpu",
@@ -113,6 +118,7 @@ go_test(
         "//pkg/log",
         "//pkg/seccomp",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/devices/nvproxy/nvprofiling",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

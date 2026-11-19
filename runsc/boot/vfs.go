@@ -2157,6 +2157,7 @@ func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, 
 		DriverCaps:             driverCaps,
 		AllowUnsupportedDriver: info.conf.NVProxyAllowUnsupportedDriver,
 		HostSettings:           info.nvidiaHostSettings,
+		Profiling:              info.nvProfiling,
 		UseDevGofer:            true,
 	})
 	if err != nil {

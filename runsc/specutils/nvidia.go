@@ -194,6 +194,10 @@ func NVProxyDriverCapsAllowed(conf *config.Config) (nvconf.DriverCaps, error) {
 	if conf.RDMAProxy {
 		allowedDriverCaps |= nvconf.CapRDMA
 	}
+	// Likewise, GPU profiling requires the privileged CapProfiling capability.
+	if conf.NVProxyProfiling == config.NVProxyProfilingEnable {
+		allowedDriverCaps |= nvconf.CapProfiling
+	}
 	return allowedDriverCaps, nil
 }
 

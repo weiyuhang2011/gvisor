@@ -76,6 +76,9 @@ func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 
 // +checklocks:l.mu
 func (r *restorer) prepareNvproxyRestoreContextLocked(ctx context.Context, l *Loader) (context.Context, error) {
+	if l.root.nvProfiling != nil {
+		ctx = context.WithValue(ctx, nvproxy.CtxProfilingClient, l.root.nvProfiling)
+	}
 	if idsJSON, ok := r.metadata[nvproxyDeviceRemapIDsKey]; ok {
 		var oldIDs []nvproxy.DeviceRemapID
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {

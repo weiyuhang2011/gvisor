@@ -44,6 +44,11 @@ import (
 
 // Options holds arguments to Register.
 type Options struct {
+	// Profiling, if not nil, is the connection to the sandbox's
+	// runsc-nvprofiler, through which profilers are allocated while the host
+	// restricts profiling to administrators.
+	Profiling *ProfilingClient
+
 	// DriverVersion is the Nvidia GPU driver version.
 	DriverVersion nvconf.DriverVersion
 
@@ -84,6 +89,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		abi:                    abiEntry.cons(),
 		version:                opts.DriverVersion,
 		capsEnabled:            opts.DriverCaps,
+		profiling:              opts.Profiling,
 		useDevGofer:            opts.UseDevGofer,
 		procDriverNvidiaParams: opts.HostSettings.ProcDriverNvidiaParams,
 		frontendFDs:            make(map[*frontendFD]struct{}),
@@ -237,6 +243,8 @@ func DeviceInfoFromVFS(vfsObj *vfs.VirtualFilesystem) *DeviceInfo {
 
 // +stateify savable
 type nvproxy struct {
+	profiling *ProfilingClient `state:"nosave"`
+
 	abi                    *driverABI `state:"nosave"`
 	version                nvconf.DriverVersion
 	capsEnabled            nvconf.DriverCaps

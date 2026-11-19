@@ -1417,6 +1417,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	log.Infof("Control socket path: %q", s.ControlSocketPath)
 	donations.DonateAndClose("controller-fd", os.NewFile(uintptr(sockFD), "control_server_socket"))
 
+	profilingPeer := donateProfilingConnection(conf, args, &donations)
+	if profilingPeer != nil {
+		defer profilingPeer.Close()
+	}
+
 	donations.Donate("spec-fd", args.SpecFile)
 
 	if err := donations.DonateLogFile("pod-init-config-fd", conf.PodInitConfig, os.O_RDONLY, lfOpts); err != nil {
@@ -1810,6 +1815,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return err
 	}
 	log.Infof("Sandbox started, PID: %d", cmd.Process.Pid)
+	if profilingPeer != nil {
+		if err := startNVProfiler(args, profilingPeer, cmd.Process.Pid); err != nil {
+			log.Warningf("GPU profiling is unavailable in this sandbox: starting runsc-nvprofiler: %v", err)
+		}
+	}
 
 	if pinRing != nil {
 		if err := spawnFDParking(pinRing, cmd.Process.Pid); err != nil {

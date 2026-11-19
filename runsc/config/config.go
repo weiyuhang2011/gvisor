@@ -433,6 +433,10 @@ type Config struct {
 	// capabilities that are allowed to be requested by the container.
 	NVProxyAllowedDriverCapabilities string `flag:"nvproxy-allowed-driver-capabilities"`
 
+	// NVProxyProfiling allows applications to use GPU performance counters,
+	// also on hosts that restrict them to administrators.
+	NVProxyProfiling NVProxyProfilingMode `flag:"nvproxy-profiling"`
+
 	// NVProxyAllowUnsupportedDriver allows nvproxy to be initialized with an
 	// unsupported driver version.
 	NVProxyAllowUnsupportedDriver bool `flag:"nvproxy-allow-unsupported-driver"`
@@ -1732,6 +1736,49 @@ func (p HostSettingsPolicy) String() string {
 	default:
 		panic(fmt.Sprintf("Invalid host settings policy %d", p))
 	}
+}
+
+// NVProxyProfilingMode controls whether applications may use GPU performance
+// counters.
+type NVProxyProfilingMode string
+
+// NVProxyProfilingMode values.
+const (
+	// NVProxyProfilingDisable leaves GPU profiling to the driver capabilities
+	// that --nvproxy-allowed-driver-capabilities allows.
+	NVProxyProfilingDisable NVProxyProfilingMode = "disable"
+
+	// NVProxyProfilingEnable allows the profiling driver capability, and starts
+	// runsc-nvprofiler, which holds CAP_PERFMON, for each sandbox to make the
+	// driver calls that hosts restricting profiling to administrators require
+	// it for.
+	NVProxyProfilingEnable NVProxyProfilingMode = "enable"
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (m *NVProxyProfilingMode) Set(v string) error {
+	switch mode := NVProxyProfilingMode(v); mode {
+	case NVProxyProfilingDisable, NVProxyProfilingEnable:
+		*m = mode
+		return nil
+	}
+	return fmt.Errorf("invalid value %q; must be %s or %s", v, NVProxyProfilingDisable, NVProxyProfilingEnable)
+}
+
+// Ptr returns a pointer to `m`.
+// Useful in flag declaration line.
+func (m NVProxyProfilingMode) Ptr() *NVProxyProfilingMode {
+	return &m
+}
+
+// Get implements flag.Get.
+func (m *NVProxyProfilingMode) Get() any {
+	return *m
+}
+
+// String implements flag.String.
+func (m NVProxyProfilingMode) String() string {
+	return string(m)
 }
 
 // SidecarReleasePolicy controls sidecar release version enforcement policy.

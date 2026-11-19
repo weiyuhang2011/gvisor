@@ -831,6 +831,30 @@ func TestNvidiaDriverCapabilities(t *testing.T) {
 	}
 }
 
+func TestNVProxyDriverCapsAllowedProfiling(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		caps      string
+		profiling config.NVProxyProfilingMode
+		want      bool
+	}{
+		{name: "disabled", caps: "compute,utility", profiling: config.NVProxyProfilingDisable},
+		{name: "enabled", caps: "compute,utility", profiling: config.NVProxyProfilingEnable, want: true},
+		{name: "allowed capability", caps: "compute,utility,profiling", profiling: config.NVProxyProfilingDisable, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := config.Config{NVProxyAllowedDriverCapabilities: tc.caps, NVProxyProfiling: tc.profiling}
+			caps, err := NVProxyDriverCapsAllowed(&conf)
+			if err != nil {
+				t.Fatalf("NVProxyDriverCapsAllowed() failed: %v", err)
+			}
+			if got := caps&nvconf.CapProfiling != 0; got != tc.want {
+				t.Errorf("NVProxyDriverCapsAllowed() = %v, profiling allowed %t, want %t", caps, got, tc.want)
+			}
+		})
+	}
+}
+
 type fakeFileInfo struct {
 	os.FileInfo
 	mode os.FileMode

@@ -1347,9 +1347,15 @@ func ctrlPerfRatedTDPSetControl[Params any, PtrParams hasRatedTDPControlPtr[Para
 	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return 0, err
 	}
-	if client, input, vPstateType := ctrlParams.GetRatedTDPControl(); !ratedTDPControlAllowed(client, input, vPstateType) {
+	client, input, vPstateType := ctrlParams.GetRatedTDPControl()
+	if !ratedTDPControlAllowed(client, input, vPstateType) {
 		fi.ctx.Warningf("nvproxy: rejecting NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL with client=%d input=%d vPstateType=%d", client, input, vPstateType)
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+	}
+	if fi.fd.dev.nvp.profiling != nil && input == nvgpu.NV2080_CTRL_PERF_RATED_TDP_ACTION_FORCE_LOCK {
+		// While the host restricts profiling to administrators, the driver
+		// lets only callers with CAP_PERFMON lock clocks to boost.
+		return nvprofilerLockBoost(fi, ioctlParams)
 	}
 	n, err := rmControlInvoke(fi, ioctlParams, ctrlParams)
 	if err != nil {
@@ -1597,6 +1603,9 @@ func lockAllocClient(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETER
 
 // rmAllocProfilerDevice handles MAXWELL_PROFILER_DEVICE allocation.
 func rmAllocProfilerDevice(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	if fi.fd.dev.nvp.profiling != nil {
+		return nvprofilerAllocProfilerDevice(fi, ioctlParams, isNVOS64)
+	}
 	if ioctlParams.PAllocParms == 0 {
 		return rmAllocInvoke[nvgpu.NVB2CC_ALLOC_PARAMETERS](fi, ioctlParams, nil, isNVOS64, addSimpleObjDepParentLocked)
 	}
