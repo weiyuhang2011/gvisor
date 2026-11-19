@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/log"
 )
 
 // DeviceAny matches any device major or minor number in a DeviceRule.
@@ -79,6 +80,17 @@ func (c *cgroupV1) AllowDevices(rules []DeviceRule) error {
 	// apply. The kernel merges a rule into the entry it already has for the
 	// device.
 	if strings.HasPrefix(list, "a ") {
+		// The kernel refuses to stop allowing all devices once the cgroup has
+		// children. This happens for a sandbox that an older runsc created
+		// without a device cgroup, so leave it as it is.
+		children, err := hasChildCgroups(dir)
+		if err != nil {
+			return err
+		}
+		if children {
+			log.Warningf("Cgroup %q allows all devices and has children, leaving it unconfined", path)
+			return nil
+		}
 		if err := setValue(path, "devices.deny", "a"); err != nil {
 			return err
 		}
@@ -89,6 +101,20 @@ func (c *cgroupV1) AllowDevices(rules []DeviceRule) error {
 		}
 	}
 	return nil
+}
+
+// hasChildCgroups returns true if the cgroup directory dir has a child cgroup.
+func hasChildCgroups(dir *os.File) (bool, error) {
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return false, fmt.Errorf("listing cgroup %q: %w", dir.Name(), err)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // devicesXattr holds, on the cgroup's directory, a deviceState recording what
