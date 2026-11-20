@@ -148,6 +148,7 @@ const (
 
 	finalizeResultSuccess
 	finalizeResultConflict
+	finalizeResultRemoved
 )
 
 // conn is a tracked connection.
@@ -171,6 +172,12 @@ type conn struct {
 	//
 	// +checklocks:mu
 	sourceManip manipType
+
+	// masqNIC records the original MASQUERADE egress. Other bindings leave it
+	// zero. It is written with mu and ct.mu read locked, and read only with
+	// ct.mu write locked.
+	masqNIC tcpip.NICID
+
 	// destinationManip indicates the destination's manipulation type.
 	//
 	// +checklocks:mu
@@ -304,8 +311,8 @@ type ConnTrack struct {
 	rng   connTrackRNG `state:"nosave"`
 
 	mu connTrackRWMutex `state:"nosave"`
-	// mu protects the buckets slice, but not buckets' contents. Only take
-	// the write lock if you are modifying the slice or saving for S/R.
+	// Packet writers hold mu for reading while modifying connection state.
+	// Saving and rebuilding the table require exclusive access.
 	//
 	// +checklocks:mu
 	buckets []bucket
@@ -488,9 +495,9 @@ func (ct *ConnTrack) init() {
 // restore redraws the hash seeds and rebuilds bucket placement before packets
 // or the connection reaper can access the restored table.
 func (ct *ConnTrack) restore(rng connTrackRNG, seed, nftIDSeed uint32) {
-	ct.rng = rng
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
+	ct.rng = rng
 	ct.seed = seed
 	ct.nftIDSeed = nftIDSeed
 	if len(ct.buckets) == 0 {
@@ -519,6 +526,8 @@ func (ct *ConnTrack) restore(rng connTrackRNG, seed, nftIDSeed uint32) {
 // If the packet's protocol is trackable, the connection's state is updated to
 // match the contents of the packet.
 func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation bool) *tuple {
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
 	// Get or (maybe) create a connection.
 	t := func() *tuple {
 		var allowNewConn bool
@@ -562,9 +571,7 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 			}
 		}
 
-		ct.mu.RLock()
 		bkt := &ct.buckets[ct.bucket(tid)]
-		ct.mu.RUnlock()
 
 		now := ct.clock.NowMonotonic()
 		if t := bkt.connForTID(tid, now); t != nil {
@@ -621,9 +628,13 @@ func (ct *ConnTrack) GetConnAndUpdatePkt(pkt *PacketBuffer, skipChecksumValidati
 
 func (ct *ConnTrack) connForTID(tid tupleID) *tuple {
 	ct.mu.RLock()
-	bkt := &ct.buckets[ct.bucket(tid)]
-	ct.mu.RUnlock()
+	defer ct.mu.RUnlock()
+	return ct.connForTIDLocked(tid)
+}
 
+// +checklocksread:ct.mu
+func (ct *ConnTrack) connForTIDLocked(tid tupleID) *tuple {
+	bkt := &ct.buckets[ct.bucket(tid)]
 	return bkt.connForTID(tid, ct.clock.NowMonotonic())
 }
 
@@ -751,10 +762,9 @@ func (bkt *bucket) connForTIDRLocked(tid tupleID, now tcpip.MonotonicTime) *tupl
 	return nil
 }
 
-func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
-	ct.mu.RLock()
+// +checklocksread:ct.mu
+func (ct *ConnTrack) finalizeLocked(cn *conn) finalizeResult {
 	buckets := ct.buckets
-	ct.mu.RUnlock()
 
 	{
 		tid := cn.reply.tupleID
@@ -808,8 +818,13 @@ func (cn *conn) getFinalizeResult() finalizeResult {
 // goroutine will perform the work to finalize the connection, but all
 // goroutines will block until the finalizing goroutine finishes finalizing.
 func (cn *conn) finalize() bool {
+	cn.ct.mu.RLock()
+	defer cn.ct.mu.RUnlock()
+	if cn.getFinalizeResult() == finalizeResultRemoved {
+		return false
+	}
 	cn.finalizeOnce.Do(func() {
-		cn.finalizeResult.Store(uint32(cn.ct.finalize(cn)))
+		cn.finalizeResult.Store(uint32(cn.ct.finalizeLocked(cn))) // +checklocksforce: Once.Do calls this inline while cn.ct.mu is read locked.
 	})
 
 	switch res := cn.getFinalizeResult(); res {
@@ -847,6 +862,43 @@ func tupleHash(id tupleID, seed uint32) uint32 {
 func (ct *ConnTrack) bucketWithTableLength(id tupleID, tableLength int) int {
 	h := tupleHash(id, ct.seed)
 	return int(h) % tableLength
+}
+
+// removeStaleMasquerade drops bindings whose source address is no longer
+// assigned to their original egress. The caller snapshots NIC addresses
+// first to avoid nesting the stack and conntrack locks.
+func (ct *ConnTrack) removeStaleMasquerade(addresses map[tcpip.NICID][]tcpip.ProtocolAddress) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	for i := range ct.buckets {
+		b := &ct.buckets[i]
+		b.mu.Lock()
+		for t := b.tuples.Front(); t != nil; {
+			cn := t.conn
+			next := t.Next()
+			if cn.masqNIC != 0 && !hasMasqueradeAddress(addresses[cn.masqNIC], cn.reply.tupleID) {
+				// Both tuples may be adjacent in this bucket.
+				if next != nil && next.conn == cn {
+					next = next.Next()
+				}
+				if ct.removeTuplePairLocked(t, i, b) {
+					// A packet between hooks may still hold this connection.
+					cn.finalizeResult.Store(uint32(finalizeResultRemoved))
+				}
+			}
+			t = next
+		}
+		b.mu.Unlock()
+	}
+}
+
+func hasMasqueradeAddress(addresses []tcpip.ProtocolAddress, reply tupleID) bool {
+	for _, address := range addresses {
+		if address.Protocol == reply.netProto && address.AddressWithPrefix.Addr() == reply.dstAddr {
+			return true
+		}
+	}
+	return false
 }
 
 // reapUnused deletes timed out entries from the conntrack map. The rules for
@@ -922,6 +974,15 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 		return false
 	}
 
+	ct.removeTuplePairLocked(reapingTuple, bktID, bkt)
+	return true
+}
+
+// removeTuplePairLocked removes both directions when the bucket order permits.
+//
+// +checklocksread:ct.mu
+// +checklocks:bkt.mu
+func (ct *ConnTrack) removeTuplePairLocked(reapingTuple *tuple, bktID int, bkt *bucket) bool {
 	var otherTuple *tuple
 	if reapingTuple.reply {
 		otherTuple = &reapingTuple.conn.original
@@ -935,7 +996,7 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 	// To maintain lock order, we can only reap both tuples if the tuple for the
 	// other direction appears later in the table.
 	if bktID > otherTupleBktID && replyTupleInserted {
-		return true
+		return false
 	}
 
 	bkt.tuples.Remove(reapingTuple)

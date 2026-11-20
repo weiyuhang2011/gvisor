@@ -203,3 +203,20 @@ go_test(
         "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
     ],
 )
+
+go_test(
+    name = "dind_restore_test",
+    size = "small",
+    srcs = ["dind_restore_test.go"],
+    deps = [
+        "//pkg/buffer",
+        "//pkg/state",
+        "//pkg/tcpip",
+        "//pkg/tcpip/checksum",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/transport/udp",
+    ],
+)

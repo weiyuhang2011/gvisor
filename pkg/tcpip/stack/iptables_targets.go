@@ -439,6 +439,9 @@ func (mt *MasqueradeTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, addre
 
 	address := ep.AddressWithPrefix().Addr()
 	ep.DecRef()
+	if t := pkt.tuple; t != nil {
+		t.conn.recordMasqueradeEgress(r.OutgoingNIC())
+	}
 	if mt.Ports.Size != 0 {
 		return natAction(pkt, hook, r, mt.Ports, address, false /* dnat */, true /* changePort */, true /* changeAddress */)
 	}

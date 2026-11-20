@@ -1165,7 +1165,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
-	if n.kind == "tun" || opts.Checkpointable {
+	if n.checkpointable {
 		s.preservedNICs[id] = n
 	}
 	if n.IsLoopback() {
@@ -2499,6 +2499,9 @@ func (s *Stack) PrepareRestore() {
 	s.mu.Unlock()
 	for _, r := range preservedRoutes {
 		s.AddRoute(r)
+	}
+	if s.tables != nil {
+		s.tables.connections.removeStaleMasquerade(s.AllAddresses())
 	}
 }
 

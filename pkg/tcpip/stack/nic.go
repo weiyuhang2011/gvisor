@@ -51,6 +51,10 @@ type nic struct {
 	kind    string
 	context NICContext
 
+	// checkpointable is immutable and set when the link endpoint lives in
+	// Sentry memory and survives restore. Host FD-backed NICs leave it false.
+	checkpointable bool
+
 	// minMTU and maxMTU are immutable bounds on MTU changes. Zero means that
 	// the corresponding bound is unrestricted.
 	minMTU uint32
@@ -225,6 +229,7 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		experimentIPOptionEnabled:        opts.EnableExperimentIPOption,
 		allowExternalIPv4LoopbackTraffic: opts.AllowExternalIPv4LoopbackTraffic,
 		kind:                             opts.Kind,
+		checkpointable:                   opts.Checkpointable || opts.Kind == "tun",
 		minMTU:                           opts.MinMTU,
 		maxMTU:                           opts.MaxMTU,
 		multicast:                        opts.Multicast,

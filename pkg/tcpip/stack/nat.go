@@ -293,6 +293,8 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 	}
 	lastPortOrIdent := uint16(lastPortOrIdentU32)
 
+	cn.ct.mu.RLock()
+	defer cn.ct.mu.RUnlock()
 	cn.mu.Lock()
 	defer cn.mu.Unlock()
 
@@ -340,7 +342,7 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 		// Or, does the reply tuple refer to the same connection as the current one that
 		// we are NATing? This would apply, for example, to a self-connected socket,
 		// where the original and reply tuples are identical.
-		other := cn.ct.connForTID(cn.reply.tupleID)
+		other := cn.ct.connForTIDLocked(cn.reply.tupleID)
 		if other == nil || other.conn == cn {
 			// Yes! No need to change the port.
 			return true
@@ -375,7 +377,7 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 
 			*portOrIdent = uint16(newPortOrIdentU32)
 
-			if other := cn.ct.connForTID(cn.reply.tupleID); other == nil {
+			if other := cn.ct.connForTIDLocked(cn.reply.tupleID); other == nil {
 				// We found a unique tuple!
 				return true
 			}
@@ -426,6 +428,7 @@ func IPTPerformNAT(pkt *PacketBuffer, hook Hook, r *Route, portsOrIdents PortOrI
 // will do nothing if the original tuple is already unique.
 func IPTMaybePerformNoopNAT(pkt *PacketBuffer, hook Hook, r *Route, dnat bool) {
 	cn := pkt.tuple.conn
+	cn.ct.mu.RLock()
 	cn.mu.Lock()
 	var manip *manipType
 	if dnat {
@@ -435,16 +438,19 @@ func IPTMaybePerformNoopNAT(pkt *PacketBuffer, hook Hook, r *Route, dnat bool) {
 	}
 	if *manip != manipNotPerformed {
 		cn.mu.Unlock()
+		cn.ct.mu.RUnlock()
 		_ = IPTHandlePacket(pkt, hook, r)
 		return
 	}
 	if dnat {
 		*manip = manipPerformedNoop
 		cn.mu.Unlock()
+		cn.ct.mu.RUnlock()
 		_ = IPTHandlePacket(pkt, hook, r)
 		return
 	}
 	cn.mu.Unlock()
+	cn.ct.mu.RUnlock()
 
 	// At this point, we know that NAT has not yet been performed on this
 	// connection, and the DNAT case has been handled with a no-op. For SNAT, we
@@ -523,6 +529,7 @@ func (cn *conn) IsNATApplied(natType NATType) bool {
 // ConfigureNoopNAT configures the connection for no-op NAT.
 // Similar to the func `IPTMaybePerformNoopNAT` except that this one only configures NO-OP NAT and is independent of IPTables.
 func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
+	cn.ct.mu.RLock()
 	cn.mu.Lock()
 	var manip *manipType
 	if natType == DNAT {
@@ -533,15 +540,18 @@ func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
 
 	if *manip != manipNotPerformed {
 		cn.mu.Unlock()
+		cn.ct.mu.RUnlock()
 		return true
 	}
 
 	if natType == DNAT {
 		*manip = manipPerformedNoop
 		cn.mu.Unlock()
+		cn.ct.mu.RUnlock()
 		return true
 	}
 	cn.mu.Unlock()
+	cn.ct.mu.RUnlock()
 
 	// At this point, we know that NAT has not yet been performed on this
 	// connection, and the DNAT case has been handled with a no-op. For SNAT, we
@@ -612,5 +622,19 @@ func (cn *conn) configureMasquerade(pkt *PacketBuffer, route *Route, outNICID tc
 	ep.DecRef()
 
 	// Configure NAT for the packet to change the source address.
+	cn.recordMasqueradeEgress(outNICID)
 	return cn.ConfigureNAT(ports, address, SNAT, changePort, true /* changeAddress */)
+}
+
+// recordMasqueradeEgress notes the interface a new MASQUERADE binding uses.
+// Restore drops the binding once that interface no longer owns the mapped
+// address.
+func (cn *conn) recordMasqueradeEgress(nic tcpip.NICID) {
+	cn.ct.mu.RLock()
+	defer cn.ct.mu.RUnlock()
+	cn.mu.Lock()
+	defer cn.mu.Unlock()
+	if cn.sourceManip == manipNotPerformed {
+		cn.masqNIC = nic
+	}
 }

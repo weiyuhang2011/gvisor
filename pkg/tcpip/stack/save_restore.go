@@ -94,6 +94,17 @@ func (s *Stack) ensureRNG() {
 	}
 }
 
+// afterLoad is invoked by stateify. Host interfaces can deliver packets before
+// PrepareRestore hands conntrack the stack's generator, and NAT port selection
+// needs one.
+func (it *IPTables) afterLoad(context.Context) {
+	var v int64
+	if err := binary.Read(cryptorand.Reader, binary.LittleEndian, &v); err != nil {
+		panic(err)
+	}
+	it.connections.rng = rand.New(&lockedRandomSource{src: rand.NewSource(v)})
+}
+
 // afterLoad is invoked by stateify.
 //
 // +checklocksexclude:s.mu

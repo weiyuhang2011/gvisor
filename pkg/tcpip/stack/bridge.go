@@ -15,6 +15,8 @@
 package stack
 
 import (
+	"context"
+
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -161,12 +163,12 @@ func NewBridgeEndpoint(mtu uint32) *BridgeEndpoint {
 type BridgeEndpoint struct {
 	mu bridgeRWMutex `state:"nosave"`
 	// +checklocks:mu
-	ports map[tcpip.NICID]*bridgePort
+	ports map[tcpip.NICID]*bridgePort `state:".(savedBridgePorts)"`
 	// localAddrs counts the ports with each link address, like the
 	// BR_FDB_LOCAL entries Linux keeps for its ports.
 	//
 	// +checklocks:mu
-	localAddrs map[tcpip.LinkAddress]int
+	localAddrs map[tcpip.LinkAddress]int `state:"nosave"`
 	// +checklocks:mu
 	dispatcher NetworkDispatcher
 	// +checklocks:mu
@@ -176,8 +178,61 @@ type BridgeEndpoint struct {
 	// +checklocks:mu
 	mtu uint32
 	// +checklocks:mu
-	fdbTable        map[BridgeFDBKey]BridgeFDBEntry
+	fdbTable        map[BridgeFDBKey]BridgeFDBEntry `state:"nosave"`
 	maxHeaderLength atomicbitops.Uint32
+}
+
+// savedBridgePorts holds the bridge state that refers to its ports.
+//
+// +stateify savable
+type savedBridgePorts struct {
+	ports      map[tcpip.NICID]*bridgePort
+	localAddrs map[tcpip.LinkAddress]int
+	fdbTable   map[BridgeFDBKey]BridgeFDBEntry
+}
+
+// savePorts copies the port state under mu, since ports keep learning while a
+// live checkpoint encodes the bridge. It leaves out ports whose NIC does not
+// survive restore: a host FD-backed NIC can be enslaved to a sandbox bridge,
+// and its descriptor numbers would name unrelated files in the restored
+// Sentry.
+func (b *BridgeEndpoint) savePorts() savedBridgePorts {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	saved := savedBridgePorts{
+		ports:      make(map[tcpip.NICID]*bridgePort, len(b.ports)),
+		localAddrs: make(map[tcpip.LinkAddress]int, len(b.localAddrs)),
+		fdbTable:   make(map[BridgeFDBKey]BridgeFDBEntry, len(b.fdbTable)),
+	}
+	for id, p := range b.ports {
+		if p.nic.checkpointable {
+			saved.ports[id] = p
+			saved.localAddrs[p.addr]++ // +checklocksforce: p.bridge is b.
+		}
+	}
+	for k, e := range b.fdbTable {
+		if e.port.nic.checkpointable {
+			saved.fdbTable[k] = e
+		}
+	}
+	return saved
+}
+
+func (b *BridgeEndpoint) loadPorts(_ context.Context, saved savedBridgePorts) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ports = saved.ports
+	b.localAddrs = saved.localAddrs
+	b.fdbTable = saved.fdbTable
+	if b.ports == nil {
+		b.ports = make(map[tcpip.NICID]*bridgePort)
+	}
+	if b.localAddrs == nil {
+		b.localAddrs = make(map[tcpip.LinkAddress]int)
+	}
+	if b.fdbTable == nil {
+		b.fdbTable = make(map[BridgeFDBKey]BridgeFDBEntry)
+	}
 }
 
 // WritePackets implements stack.LinkEndpoint.WritePackets.
