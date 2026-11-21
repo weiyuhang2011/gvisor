@@ -1378,6 +1378,8 @@ cc_library(
     ],
     deps = [
         ":iptables_types",
+        "//test/util:cleanup",
+        "//test/util:posix_error",
     ],
 )
 
@@ -1393,6 +1395,7 @@ cc_binary(
         ":iptables_types",
         ":iptables_util",
         "//test/util:capability_util",
+        "//test/util:cleanup",
         "//test/util:file_descriptor",
         "//test/util:logging",
         "//test/util:multiprocess_util",

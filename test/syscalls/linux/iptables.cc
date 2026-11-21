@@ -17,7 +17,15 @@
 #include <arpa/inet.h>
 #include <linux/capability.h>
 #include <linux/netfilter.h>
+#include <linux/netfilter/nf_conntrack_common.h>
 #include <linux/netfilter/x_tables.h>
+#include <linux/netfilter/xt_addrtype.h>
+#include <linux/netfilter/xt_comment.h>
+#include <linux/netfilter/xt_conntrack.h>
+#include <linux/netfilter/xt_mark.h>
+#include <linux/netfilter/xt_multiport.h>
+#include <linux/netfilter/xt_owner.h>
+#include <linux/netfilter/xt_tcpudp.h>
 #include <linux/netfilter_ipv4.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -32,6 +40,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -46,6 +55,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "test/syscalls/linux/iptables_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -740,6 +750,99 @@ TEST(IPTablesBasic, UserChainTargetCrash) {
       setsockopt(sock.get(), SOL_IP, IPT_SO_SET_REPLACE, replace.data(),
                  replace.size()),
       AnyOf(SyscallFailsWithErrno(EINVAL), SyscallFailsWithErrno(ENOPROTOOPT)));
+}
+
+// Tests that matches read back with the revision and the data that they were
+// written with.
+TEST_F(IPTablesTest, MatchRevisionReadsBack) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  struct xt_owner_match_info owner = {};
+  owner.match = XT_OWNER_UID;
+  struct xt_mark_mtinfo1 mark = {};
+  mark.mark = 1;
+  mark.mask = 0xffffffff;
+  struct xt_multiport_v1 multiport = {};
+  multiport.flags = XT_MULTIPORT_DESTINATION;
+  multiport.count = 2;
+  multiport.ports[0] = 80;
+  multiport.ports[1] = 443;
+  struct xt_multiport multiport0 = {};
+  multiport0.flags = XT_MULTIPORT_DESTINATION;
+  multiport0.count = 2;
+  multiport0.ports[0] = 80;
+  multiport0.ports[1] = 443;
+  struct xt_conntrack_mtinfo1 conntrack1 = {};
+  conntrack1.match_flags = XT_CONNTRACK_STATE;
+  conntrack1.state_mask = XT_CONNTRACK_STATE_BIT(IP_CT_ESTABLISHED);
+  struct xt_conntrack_mtinfo2 conntrack2 = {};
+  conntrack2.match_flags = XT_CONNTRACK_STATE;
+  conntrack2.state_mask = XT_CONNTRACK_STATE_BIT(IP_CT_ESTABLISHED);
+  struct xt_conntrack_mtinfo3 conntrack3 = {};
+  conntrack3.match_flags = XT_CONNTRACK_STATE;
+  conntrack3.state_mask = XT_CONNTRACK_STATE_BIT(IP_CT_ESTABLISHED);
+  struct xt_tcp tcp = {};
+  tcp.spts[1] = 0xffff;
+  tcp.dpts[0] = 80;
+  tcp.dpts[1] = 80;
+  struct xt_udp udp = {};
+  udp.spts[1] = 0xffff;
+  udp.dpts[0] = 53;
+  udp.dpts[1] = 53;
+  struct xt_comment_info comment = {};
+  snprintf(comment.comment, sizeof(comment.comment), "%s", "test");
+  struct xt_addrtype_info_v1 addrtype = {};
+  addrtype.dest = XT_ADDRTYPE_LOCAL;
+  const struct {
+    const char* name;
+    uint8_t revision;
+    const void* data;
+    size_t size;
+    uint16_t proto;
+  } matches[] = {
+      {"owner", 1, &owner, sizeof(owner), IPPROTO_TCP},
+      {"mark", 1, &mark, sizeof(mark), IPPROTO_TCP},
+      {"multiport", 1, &multiport, sizeof(multiport), IPPROTO_TCP},
+      // Only gVisor still has multiport revision 0.
+      {"multiport", 0, &multiport0, sizeof(multiport0), IPPROTO_TCP},
+      {"conntrack", 1, &conntrack1, sizeof(conntrack1), IPPROTO_TCP},
+      {"conntrack", 2, &conntrack2, sizeof(conntrack2), IPPROTO_TCP},
+      {"conntrack", 3, &conntrack3, sizeof(conntrack3), IPPROTO_TCP},
+      {"tcp", 0, &tcp, sizeof(tcp), IPPROTO_TCP},
+      {"udp", 0, &udp, sizeof(udp), IPPROTO_UDP},
+      {"comment", 0, &comment, sizeof(comment), IPPROTO_TCP},
+      {"addrtype", 1, &addrtype, sizeof(addrtype), IPPROTO_TCP},
+  };
+  for (const auto& m : matches) {
+    SCOPED_TRACE(::testing::Message()
+                 << m.name << " revision " << static_cast<int>(m.revision));
+    // Linux kernels can be built without some of these matches, but gVisor
+    // must report each revision that it accepts.
+    if (!ASSERT_NO_ERRNO_AND_VALUE(
+            HaveMatchRevision(s_, false, m.name, m.revision))) {
+      ASSERT_FALSE(IsRunningOnGvisor());
+      continue;
+    }
+    std::vector<char> match =
+        MakeEntryMatch(m.name, m.revision, m.data, m.size);
+    struct ipt_entry header;
+    memset(&header, 0, sizeof(header));
+    header.ip.proto = m.proto;
+    Cleanup restore = ASSERT_NO_ERRNO_AND_VALUE(
+        ReplaceTableWithRule(s_, false, "filter", NF_IP_LOCAL_OUT,
+                             MakeRule(header, {match}, MakeAcceptTarget())));
+
+    TableEntries table =
+        ASSERT_NO_ERRNO_AND_VALUE(GetTable(s_, false, "filter"));
+    const struct xt_entry_match* got =
+        reinterpret_cast<const struct xt_entry_match*>(
+            table.HookEntry(NF_IP_LOCAL_OUT) + sizeof(struct ipt_entry));
+    EXPECT_STREQ(got->u.user.name, m.name);
+    EXPECT_EQ(got->u.user.revision, m.revision);
+    ASSERT_EQ(got->u.user.match_size, match.size());
+    EXPECT_EQ(memcmp(got->data, m.data, m.size), 0);
+  }
 }
 
 }  // namespace
