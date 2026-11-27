@@ -20,6 +20,7 @@ package platform
 import (
 	"fmt"
 	"sort"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -648,6 +649,12 @@ type Options struct {
 
 	// TSCOffset is an offset to apply to the guest TSC counter (currently KVM only).
 	TSCOffset uint64
+
+	// SubprocessPoolTTL is the time after which Systrap destroys a
+	// subprocess that is idle in its subprocess pool. The two most
+	// recently released subprocesses are not expired. If it is zero,
+	// Systrap never destroys idle subprocesses.
+	SubprocessPoolTTL time.Duration
 }
 
 // Constructor represents a platform type.

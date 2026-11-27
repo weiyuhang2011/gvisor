@@ -47,6 +47,12 @@ func TestMain(m *testing.M) {
 	switch mode := os.Getenv(childEnv); mode {
 	case "":
 		cpuid.Initialize()
+		// Reap the children of destroyed stub processes, as the Sentry
+		// does as PID 1.
+		if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+			fmt.Fprintf(os.Stderr, "PR_SET_CHILD_SUBREAPER failed: %v\n", err)
+			os.Exit(1)
+		}
 		os.Exit(m.Run())
 	case "stuck":
 		for {
@@ -98,12 +104,22 @@ func newSystrapTest(t *testing.T) (*Systrap, platform.AddressSpace, *platformCon
 	if err != nil {
 		t.Fatalf("failed to create Systrap platform: %v", err)
 	}
+	as, pctx, ac := newUserCodeContext(t, s)
+	t.Cleanup(as.Release)
+	t.Cleanup(pctx.Release)
+	return s, as, pctx, ac
+}
+
+// newUserCodeContext maps userCode into a new address space of s, and returns
+// a context ready to Switch into it. The caller must release the address
+// space and the context.
+func newUserCodeContext(t *testing.T, s *Systrap) (platform.AddressSpace, *platformContext, *arch.Context64) {
+	t.Helper()
 
 	as, err := s.NewAddressSpace(platform.AddressSpaceOptions{})
 	if err != nil {
 		t.Fatalf("failed to create address space: %v", err)
 	}
-	t.Cleanup(as.Release)
 
 	fr, err := s.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
@@ -121,11 +137,10 @@ func newSystrapTest(t *testing.T) (*Systrap, platform.AddressSpace, *platformCon
 	}
 
 	pctx := s.NewContext(pkgcontext.Background()).(*platformContext)
-	t.Cleanup(pctx.Release)
 
 	ac := arch.New(arch.Host)
 	ac.SetIP(uintptr(userCodeAddr))
-	return s, as, pctx, ac
+	return as, pctx, ac
 }
 
 // TestSwitchThreadIDVisibility runs a real Systrap instance and verifies
@@ -410,9 +425,13 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 			}
 			s.kickSysmsgMu.Lock()
 			outOfUse := s.numSysmsgStacksOutOfUse
+			kept := append([]memmap.FileRange(nil), s.sysmsgStacksOutOfUse...)
 			s.kickSysmsgMu.Unlock()
 			if outOfUse != 1 {
 				t.Errorf("numSysmsgStacksOutOfUse: got %d, want 1", outOfUse)
+			}
+			if len(kept) != 1 {
+				t.Fatalf("sysmsgStacksOutOfUse: got %v, want 1 range", kept)
 			}
 			if id, ok := s.sysmsgStackPool.Get(); ok && id == stackID {
 				t.Errorf("stack ID %d returned to the pool", id)
@@ -424,6 +443,12 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 			}
 			if mapped && isFreed(s.memoryFile, fr) {
 				t.Errorf("stack range %v was freed", fr)
+			}
+			if mapped && kept[0] != fr {
+				t.Errorf("stack range kept out of use: got %v, want %v", kept[0], fr)
+			}
+			if isFreed(s.memoryFile, kept[0]) {
+				t.Errorf("stack range %v kept out of use was freed", kept[0])
 			}
 		})
 	}

@@ -174,17 +174,10 @@ func (t *syscallThread) init(seccompNotify bool) error {
 }
 
 func (t *syscallThread) destroy() {
+	// destroy runs while the syscall thread is still being set up, before the
+	// stub enters its seccomp notification loop, so closing the notify FD here
+	// does not make the stub retry its notification in a loop.
 	closeSeccompNotifyFD(&t.seccompNotify)
-	if t.sentryAddr != 0 {
-		errno := hostsyscall.RawSyscallErrno(
-			unix.SYS_MUNMAP,
-			t.sentryAddr,
-			syscallThreadMessageSize,
-			0)
-		if errno != 0 {
-			panic(fmt.Sprintf("mumap failed: %v", errno))
-		}
-	}
 	if t.stubAddr != 0 {
 		_, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, unix.SYS_MUNMAP,
 			arch.SyscallArgument{Value: t.stubAddr},
@@ -194,6 +187,25 @@ func (t *syscallThread) destroy() {
 			return
 		}
 	}
+	t.releaseSentryMemory()
+}
+
+// releaseSentryMemory unmaps the shared message from the Sentry and releases
+// it.
+func (t *syscallThread) releaseSentryMemory() {
+	if t.sentryAddr != 0 {
+		errno := hostsyscall.RawSyscallErrno(
+			unix.SYS_MUNMAP,
+			t.sentryAddr,
+			syscallThreadMessageSize,
+			0)
+		if errno != 0 {
+			panic(fmt.Sprintf("munmap failed: %v", errno))
+		}
+	}
+	t.sentryAddr = 0
+	t.sentryMessage = nil
+	t.stubMessage = nil
 	t.subproc.memoryFile.DecRef(t.stackRange)
 	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 }

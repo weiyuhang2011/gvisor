@@ -458,6 +458,13 @@ func TestValidationFail(t *testing.T) {
 			error: "num_network_channels must be > 0",
 		},
 		{
+			name: "negative-systrap-subprocess-pool-ttl",
+			flags: map[string]string{
+				"systrap-subprocess-pool-ttl": "-1s",
+			},
+			error: "--systrap-subprocess-pool-ttl must not be negative",
+		},
+		{
 			name: "qdisc-tbf-burst-overflow",
 			flags: map[string]string{
 				"qdisc-tbf-burst": "4294967296",

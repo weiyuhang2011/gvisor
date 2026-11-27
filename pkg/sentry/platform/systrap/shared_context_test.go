@@ -71,6 +71,7 @@ func newChildSharedContext(pid int) *sharedContext {
 	queue.init()
 	atomic.AddUint32(&queue.end, 1)
 	s := &subprocess{
+		requests:     make(chan any),
 		contextQueue: queue,
 		syscallThread: &syscallThread{
 			thread:        child,
@@ -528,5 +529,21 @@ func TestSyscallThreadDestroy(t *testing.T) {
 				t.Errorf("stack ID returned to the pool: got %t, want %t", ok, tc.wantFreed)
 			}
 		})
+	}
+}
+
+// BenchmarkNotifyInterrupt measures interrupting a context that a live stub
+// thread works on.
+func BenchmarkNotifyInterrupt(b *testing.B) {
+	cmd, err := startStuckChild()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stopChild(cmd)
+	// SignalInterrupt is SIGCHLD, which the child ignores.
+	sc := newChildSharedContext(cmd.Process.Pid)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sc.NotifyInterrupt()
 	}
 }

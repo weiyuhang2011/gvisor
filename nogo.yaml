@@ -273,6 +273,9 @@ analyzers:
         - pkg/refs/refcounter_test.go  # Intentional.
         # Lock-order validator tests intentionally have no protected data.
         - '^pkg/sync/locking/lockdep_test\.go:'
+        # Locking these mutexes only waits for their current holders.
+        - '^pkg/sentry/platform/systrap/subprocess\.go:'
+        - '^pkg/sentry/platform/systrap/subprocess_pool_test\.go:'
   SA4006: # Unused value assigned to variable.
     internal:
       exclude:

@@ -162,7 +162,13 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 		t.Fatalf("ownSeccompNotifyFD(%d) failed: %v", dup, err)
 	}
 	first.Store(fd)
+	// release() of a dead subprocess hands the seccomp notify FD to its request
+	// goroutine to close once the stub has exited. This subprocess has no such
+	// goroutine, so close it here as the goroutine would.
 	dead.release()
+	dead.syscallThreadMu.Lock()
+	dead.closeSeccompNotifyLocked()
+	dead.syscallThreadMu.Unlock()
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != unix.EBADF {
 		t.Errorf("FD %d after release of the first owner: got error %v, want %v", dup, err, unix.EBADF)
 	}
@@ -188,6 +194,9 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 	}
 	second.seccompNotify.Store(fd)
 	dead.release()
+	dead.syscallThreadMu.Lock()
+	dead.closeSeccompNotifyLocked()
+	dead.syscallThreadMu.Unlock()
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != nil {
 		t.Errorf("FD %d after a second release of the first owner: got error %v, want nil", dup, err)
 	}

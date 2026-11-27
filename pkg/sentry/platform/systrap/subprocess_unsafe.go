@@ -27,6 +27,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -128,8 +129,42 @@ func (s *subprocess) alive() bool {
 	wstatus := unix.WaitStatus(0)
 	pid, err := unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
 	log.Warningf("the subprocess %d exited (status: %d, err %s)", pid, wstatus, err)
+	s.stubReaped.Store(true)
 	s.dead.Store(true)
 	return false
+}
+
+// unmapSharedRegionsFromSentry unmaps contextQueue and the ThreadContext
+// memory region from the Sentry.
+func (s *subprocess) unmapSharedRegionsFromSentry() {
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, uintptr(unsafe.Pointer(s.contextQueue)), uintptr(s.contextQueueFR.Length()), 0); errno != 0 {
+		panic(fmt.Sprintf("failed to unmap the context queue: %v", errno))
+	}
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, s.threadContextRegion, uintptr(s.threadContextFR.Length()), 0); errno != 0 {
+		panic(fmt.Sprintf("failed to unmap the thread context region: %v", errno))
+	}
+	// Clear the fields that Sentry code checks before using the shared
+	// regions. Stale pointers into the released memory, for example in
+	// sharedContexts, are used only after a dead check.
+	s.contextQueue = nil
+	s.threadContextRegion = 0
+}
+
+// reapsOrphans indicates that orphaned descendants of the Sentry are
+// reparented to the Sentry. This is the case when the Sentry is PID 1 in its
+// PID namespace or a child subreaper. Destroyed subprocesses are reaped by TID,
+// so no other Sentry code may reap arbitrary children.
+var reapsOrphans atomicbitops.Bool
+
+// initReapsOrphans sets reapsOrphans.
+func initReapsOrphans() {
+	if unix.Getpid() == 1 {
+		reapsOrphans.Store(true)
+		return
+	}
+	var subreaper int32
+	_, _, errno := unix.RawSyscall(unix.SYS_PRCTL, unix.PR_GET_CHILD_SUBREAPER, uintptr(unsafe.Pointer(&subreaper)), 0)
+	reapsOrphans.Store(errno == 0 && subreaper != 0)
 }
 
 // wakeAllContexts transitions all active context slots in ContextStateNone to

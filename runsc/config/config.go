@@ -513,6 +513,11 @@ type Config struct {
 	// SystrapDisableFastPath disables the Systrap fast path entirely.
 	SystrapDisableFastPath bool `flag:"systrap-disable-fast-path"`
 
+	// SystrapSubprocessPoolTTL is the time after which Systrap destroys a
+	// subprocess that is idle in its subprocess pool. If it is zero, Systrap
+	// never destroys idle subprocesses.
+	SystrapSubprocessPoolTTL time.Duration `flag:"systrap-subprocess-pool-ttl"`
+
 	// Nftables enables support for nftables to be used instead of iptables.
 	Nftables bool `flag:"TESTONLY-nftables"`
 
@@ -639,6 +644,9 @@ func (c *Config) Validate() error {
 	if c.Platform == PlatformAuto && paths.any != "" {
 		// A single path cannot apply to every platform that auto may choose.
 		return fmt.Errorf("--platform=%s accepts only --platform_device_path={platform}={path}[,{platform}={path}...], got %q", PlatformAuto, c.PlatformDevicePath)
+	}
+	if c.SystrapSubprocessPoolTTL < 0 {
+		return fmt.Errorf("--systrap-subprocess-pool-ttl must not be negative, got %v", c.SystrapSubprocessPoolTTL)
 	}
 	if c.Overlay && c.Overlay2.Enabled() {
 		// Deprecated flag was used together with flag that replaced it.

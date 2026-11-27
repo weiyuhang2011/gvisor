@@ -125,7 +125,8 @@ func (sc *sharedContext) isActiveInSubprocess(s *subprocess) bool {
 }
 
 func (sc *sharedContext) interruptStub() (*thread, error) {
-	if sc.subprocess.dead.Load() {
+	s := sc.subprocess
+	if s.dead.Load() {
 		return nil, errDeadSubprocess
 	}
 	// If this context is not being worked on right now we need to mark it as
@@ -137,7 +138,6 @@ func (sc *sharedContext) interruptStub() (*thread, error) {
 	if threadID == invalidThreadID {
 		return nil, errNoStubThread
 	}
-	s := sc.subprocess
 	s.sysmsgThreadsMu.RLock()
 	defer s.sysmsgThreadsMu.RUnlock()
 	sysmsgThread, ok := s.sysmsgThreads[threadID]
@@ -166,6 +166,9 @@ func (sc *sharedContext) killSubprocess() {
 
 // NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
 func (sc *sharedContext) NotifyInterrupt() {
+	// See subprocess.interruptMu.
+	sc.subprocess.interruptMu.RLock()
+	defer sc.subprocess.interruptMu.RUnlock()
 	t, err := sc.interruptStub()
 	if err == errStubThreadGone {
 		sc.subprocess.syscallThread.thread.Warningf("Cannot interrupt stub thread %sas it no longer exists; killing syscall thread.", *t.loadLogPrefix())

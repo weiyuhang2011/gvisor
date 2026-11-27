@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -130,8 +131,18 @@ type subprocess struct {
 	platform.NoAddressSpaceIO
 	subprocessRefs
 
-	// requests is used to signal creation of new threads.
+	// requests is used to signal creation of new threads. It is closed under
+	// aliveMu after dead is set, so senders must hold aliveMu for reading and
+	// check dead before sending.
 	requests chan any
+	// closeRequests ensures that requests is closed only once.
+	closeRequests sync.Once
+
+	// seccompNotifyDone is signaled after the stub process was killed or
+	// has exited. The request goroutine closes the seccomp notify FD when
+	// it receives the signal. A closing FD that the request goroutine still uses can make
+	// detach fail or let another subprocess reuse the FD number.
+	seccompNotifyDone chan struct{}
 
 	// sysmsgInitRegs is used to reset sysemu regs.
 	sysmsgInitRegs arch.Registers
@@ -152,6 +163,11 @@ type subprocess struct {
 	// threadContextRegion defines the ThreadContext memory region start
 	// within the sentry address space.
 	threadContextRegion uintptr
+	// threadContextFR is the memoryFile range of the ThreadContext memory
+	// region.
+	threadContextFR memmap.FileRange
+	// contextQueueFR is the memoryFile range of contextQueue.
+	contextQueueFR memmap.FileRange
 
 	// memoryFile is used to allocate a sysmsg stack which is shared between a
 	// stub process and the Sentry.
@@ -163,6 +179,11 @@ type subprocess struct {
 
 	syscallThreadMu sync.Mutex
 	syscallThread   *syscallThread
+
+	// childTIDs holds the TIDs of all host processes cloned from the syscall
+	// thread. These processes share the address space of the stub process.
+	// +checklocks:syscallThreadMu
+	childTIDs []int32
 
 	// sysmsgThreadsMu protects sysmsgThreads
 	sysmsgThreadsMu sync.RWMutex
@@ -184,6 +205,14 @@ type subprocess struct {
 	// +checklocks:kickSysmsgMu
 	numSysmsgStacksOutOfUse int
 
+	// sysmsgStacksOutOfUse holds the memoryFile ranges of the stacks in
+	// numSysmsgStacksOutOfUse that the Sentry no longer maps. They must stay
+	// allocated until every host process that shares the stub address space has
+	// exited.
+	//
+	// +checklocks:kickSysmsgMu
+	sysmsgStacksOutOfUse []memmap.FileRange
+
 	// contextQueue is a queue of all contexts that are ready to switch back to
 	// user mode.
 	contextQueue *contextQueue
@@ -193,6 +222,24 @@ type subprocess struct {
 
 	// dead indicates whether the subprocess is alive or not.
 	dead atomicbitops.Bool
+
+	// stubReaped indicates that alive collected the exit status of the stub
+	// process. After that, the TID of the stub process can be reused.
+	stubReaped atomicbitops.Bool
+
+	// Padding keeps interruptMu off the cache line of dead, which every
+	// application switch reads: NotifyInterrupt's read-lock would otherwise
+	// invalidate that line on every interrupt.
+	_ [hostarch.CacheLineSize]byte
+
+	// interruptMu is held for reading during sharedContext.NotifyInterrupt.
+	// These calls can use stale sharedContext references from any
+	// goroutine, so the host processes that they signal are killed and
+	// reaped, and the memory that they access is released, only after dead
+	// is set and interruptMu is locked for writing once. After dead is set,
+	// NotifyInterrupt returns without access to these processes or this
+	// memory.
+	interruptMu sync.RWMutex
 }
 
 // errStubSeccompRejected is returned when the stub seccomp filter rejects a
@@ -283,6 +330,14 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 			handlePtraceSyscallRequestError(req, "error initializing thread: %v", err)
 			return
 		}
+		s.childTIDs = append(s.childTIDs, t.tid)
+		detached := false
+		defer func() {
+			if !detached {
+				// It exits by PR_SET_PDEATHSIG or by reap.
+				t.tryDetach()
+			}
+		}()
 
 		// Since the new thread was created with
 		// clone(CLONE_PTRACE), it will begin execution with
@@ -343,6 +398,7 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 
 		// Detach the thread.
 		t.detach()
+		detached = true
 
 		// Return the thread.
 		r.thread <- t
@@ -380,13 +436,13 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 
 	// The following goroutine is responsible for creating the first traced
 	// thread, and responding to requests to make additional threads in the
-	// traced process. The process will be killed and reaped when the
-	// request channel is closed, which happens in Release below.
+	// traced process. It exits when the request channel is closed.
 	requests := make(chan any)
 
 	// Ready.
 	sp := &subprocess{
 		requests:          requests,
+		seccompNotifyDone: make(chan struct{}, 1),
 		faultedContexts:   make(map[*platformContext]struct{}),
 		sysmsgStackPool:   pool.Pool{Start: 0, Limit: uint64(maxChildThreads)},
 		threadContextPool: pool.Pool{Start: 0, Limit: maxGuestContexts},
@@ -414,9 +470,13 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 		for req := range requests {
 			sp.handlePtraceSyscallRequest(req)
 		}
-
-		// Requests should never be closed.
-		panic("unreachable")
+		// No request can be in flight now. Wait until the stub process
+		// is dead: closing the FD while it is alive makes the syscall
+		// thread retry its notification in a loop.
+		<-sp.seccompNotifyDone
+		sp.syscallThreadMu.Lock()
+		sp.closeSeccompNotifyLocked()
+		sp.syscallThreadMu.Unlock()
 	}()
 
 	sp.unmap()
@@ -471,6 +531,7 @@ func (s *subprocess) mapSharedRegions() {
 	}
 
 	s.contextQueue = contextQueue
+	s.contextQueueFR = contextQueueFR
 
 	// Map thread context region into the sentry.
 	threadContextFR, err := s.memoryFile.Allocate(uint64(stubContextRegionLen), opts)
@@ -501,6 +562,7 @@ func (s *subprocess) mapSharedRegions() {
 	}
 
 	s.threadContextRegion = sentryThreadContextRegionAddr
+	s.threadContextFR = threadContextFR
 }
 
 func (s *subprocess) mapPrivateRegions() {
@@ -541,11 +603,205 @@ func (s *subprocess) release() {
 		globalPool.markAvailable(s)
 		return
 	}
+	s.releaseDead()
+}
+
+// releaseDead releases the resources of a dead subprocess.
+//
+// Preconditions: s is dead and has no references.
+func (s *subprocess) releaseDead() {
+	s.aliveMu.Lock()
+	s.closeRequestsLocked()
+	s.aliveMu.Unlock()
 	if s.syscallThread != nil {
-		closeSeccompNotifyFD(&s.syscallThread.seccompNotify)
-		wstatus := unix.WaitStatus(0)
-		unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
+		s.signalSeccompNotifyClose()
+		if !s.stubReaped.Load() {
+			wstatus := unix.WaitStatus(0)
+			unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
+		}
 	}
+}
+
+// destroy marks s dead and closes its request channel. It does not kill or
+// reap host processes; reap does that.
+//
+// Preconditions: s has no references and is not in globalPool.
+func (s *subprocess) destroy() {
+	s.aliveMu.Lock()
+	s.dead.Store(true)
+	s.closeRequestsLocked()
+	s.aliveMu.Unlock()
+	subprocessDestroyed.Increment()
+}
+
+// reap kills the stub process of s and all processes cloned from it, and
+// waits for them to exit. If all of them exited, it releases the memory
+// shared with them.
+//
+// sentryReaps indicates that orphaned descendants of the Sentry are
+// reparented to the Sentry (see reapsOrphans).
+//
+// Preconditions: destroy was called on s.
+func (s *subprocess) reap(sentryReaps bool) {
+	// See subprocess.interruptMu. After this, no Sentry goroutine signals
+	// the host processes of s, so their TIDs can be released.
+	s.interruptMu.Lock()
+	s.interruptMu.Unlock()
+
+	// No goroutine can send requests to s after requests is closed, so the
+	// request goroutine no longer changes childTIDs.
+	s.syscallThreadMu.Lock()
+	childTIDs := s.childTIDs
+	s.syscallThreadMu.Unlock()
+
+	// The children of the stub process are its children or, after the stub
+	// exits, children of the closest reaper. If the Sentry is that reaper,
+	// their TIDs are not released before waitExit, so it is safe to signal
+	// them. The children exit by PR_SET_PDEATHSIG too, but a child can fail
+	// before it sets PR_SET_PDEATHSIG.
+	if sentryReaps {
+		for _, tid := range childTIDs {
+			unix.Tgkill(int(tid), int(tid), unix.SIGKILL)
+		}
+	}
+	stubExited := s.stubReaped.Load()
+	if !stubExited {
+		s.syscallThread.thread.kill()
+		stubExited = waitExit(s.syscallThread.thread.tid)
+	}
+	// The request goroutine closes the seccomp notify FD after this
+	// signal. Closing it while the stub is alive makes the syscall thread
+	// retry its notification in a loop.
+	s.signalSeccompNotifyClose()
+	if !stubExited {
+		subprocessMemoryLeaked.Increment()
+		return
+	}
+	if !sentryReaps {
+		// Another process reaps the children, so the Sentry cannot
+		// confirm that they exited.
+		subprocessMemoryLeaked.Increment()
+		return
+	}
+	allExited := true
+	for _, tid := range childTIDs {
+		if !waitExit(tid) {
+			allExited = false
+		}
+	}
+	if !allExited {
+		// A child can still access the shared memory.
+		subprocessMemoryLeaked.Increment()
+		return
+	}
+	s.releaseSharedMemory()
+}
+
+// releaseSharedMemory unmaps the memory shared with the stub process from the
+// Sentry and releases it.
+//
+// Preconditions:
+//   - s is dead and has no references.
+//   - interruptMu was locked for writing after s became dead.
+//   - All host processes that share the address space of the stub process
+//     exited.
+func (s *subprocess) releaseSharedMemory() {
+	s.sysmsgThreadsMu.Lock()
+	for _, t := range s.sysmsgThreads {
+		t.unmapStackFromSentry()
+		s.memoryFile.DecRef(t.stackRange)
+	}
+	s.sysmsgThreads = nil
+	s.sysmsgThreadsMu.Unlock()
+
+	// Stacks in sysmsgStacksOutOfUse are already unmapped from the Sentry, and
+	// by the preconditions no host process maps them either, so release them
+	// without unmapping.
+	s.kickSysmsgMu.Lock()
+	for _, fr := range s.sysmsgStacksOutOfUse {
+		s.memoryFile.DecRef(fr)
+	}
+	s.sysmsgStacksOutOfUse = nil
+	s.kickSysmsgMu.Unlock()
+
+	s.syscallThread.releaseSentryMemory()
+
+	s.unmapSharedRegionsFromSentry()
+	s.memoryFile.DecRef(s.contextQueueFR)
+	s.memoryFile.DecRef(s.threadContextFR)
+}
+
+// reapTimeout is the maximum time that waitExit waits for a process to exit.
+const reapTimeout = 10 * time.Second
+
+// waitExit waits for the child process tid to exit and collects its exit
+// status. It returns true on success.
+//
+// It returns false if wait4 fails, if tid does not exit in reapTimeout, or if
+// wait4 reports a status other than exit, for example a ptrace stop, which
+// only the tracer thread can end.
+func waitExit(tid int32) bool {
+	if tid <= 0 {
+		log.Warningf("Unable to reap host process %d: invalid TID", tid)
+		subprocessReapFailed.Increment()
+		return false
+	}
+	deadline := time.Now().Add(reapTimeout)
+	for delay := time.Millisecond; ; delay = min(2*delay, 100*time.Millisecond) {
+		var status unix.WaitStatus
+		pid, err := unix.Wait4(int(tid), &status, unix.WNOHANG|unix.WALL, nil)
+		switch {
+		case err == unix.EINTR:
+			continue
+		case err != nil:
+			log.Warningf("Unable to reap host process %d: %v", tid, err)
+		case pid == 0 && time.Now().Before(deadline):
+			time.Sleep(delay)
+			continue
+		case pid == 0:
+			log.Warningf("Unable to reap host process %d: it did not exit in %v", tid, reapTimeout)
+		case status.Exited() || status.Signaled():
+			return true
+		default:
+			log.Warningf("Unable to reap host process %d: unexpected wait status %#x", tid, uint32(status))
+		}
+		subprocessReapFailed.Increment()
+		return false
+	}
+}
+
+// signalSeccompNotifyClose allows the request goroutine to close the seccomp
+// notify FD. The FD is shared with the stub process through CLONE_FILES, so
+// the caller must first kill the stub process.
+//
+// Preconditions: The stub process was killed or has exited.
+func (s *subprocess) signalSeccompNotifyClose() {
+	select {
+	case s.seccompNotifyDone <- struct{}{}:
+	default:
+	}
+}
+
+// closeSeccompNotifyLocked closes the seccomp notify FD.
+//
+// +checklocks:s.syscallThreadMu
+func (s *subprocess) closeSeccompNotifyLocked() {
+	closeSeccompNotifyFD(&s.syscallThread.seccompNotify)
+}
+
+// closeRequestsLocked closes s.requests.
+//
+// Preconditions: s.dead is set.
+//
+// +checklocks:s.aliveMu
+func (s *subprocess) closeRequestsLocked() {
+	s.closeRequests.Do(func() {
+		// A subprocess whose request goroutine never started, such as one built
+		// directly in a test, has no request channel to close.
+		if s.requests != nil {
+			close(s.requests)
+		}
+	})
 }
 
 // withAliveRLock executes fn while holding aliveMu.RLock(), ensuring the subprocess is alive.
@@ -583,6 +839,7 @@ func (s *subprocess) kill() {
 	if s.syscallThread != nil && s.syscallThread.thread != nil {
 		s.syscallThread.thread.kill()
 	}
+	s.closeRequestsLocked()
 }
 
 // attach attaches to the thread.
@@ -625,6 +882,11 @@ func (t *thread) detach() {
 	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(t.tid), 0, uintptr(unix.SIGSTOP), 0, 0); errno != 0 {
 		panic(fmt.Sprintf("can't detach new clone: %v", errno))
 	}
+}
+
+// tryDetach detaches from the thread like detach, but ignores errors.
+func (t *thread) tryDetach() {
+	hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(t.tid), 0, uintptr(unix.SIGSTOP), 0, 0)
 }
 
 // waitOutcome is used for wait below.
@@ -1199,6 +1461,12 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	if err := p.attach(); err != nil {
 		return err
 	}
+	defer func() {
+		if !success {
+			// It exits by PR_SET_PDEATHSIG or by reap.
+			p.tryDetach()
+		}
+	}()
 
 	// Skip SIGSTOP.
 	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(p.tid), 0); errno != 0 {
@@ -1221,6 +1489,10 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	if err != nil {
 		return fmt.Errorf("failed to allocate a new stack: %w", err)
 	}
+	// sentryStackUnmapped becomes true once the cleanup below removes the
+	// Sentry's mapping of fr. It gates whether releaseSharedMemory may later
+	// free fr.
+	sentryStackUnmapped := false
 	defer func() {
 		if success {
 			return
@@ -1229,6 +1501,13 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 			p.Warningf("The stub may still map the sysmsg stack, keeping %v and stack ID %d out of use", fr, p.sysmsgStackID)
 			s.kickSysmsgMu.Lock()
 			s.numSysmsgStacksOutOfUse++
+			// releaseSharedMemory frees the ranges in sysmsgStacksOutOfUse, so
+			// only record fr once the Sentry no longer maps it. If the Sentry
+			// mapping outlived the failure, keep fr allocated rather than risk
+			// reusing memory still mapped in the Sentry.
+			if sentryStackUnmapped {
+				s.sysmsgStacksOutOfUse = append(s.sysmsgStacksOutOfUse, fr)
+			}
 			s.kickSysmsgMu.Unlock()
 			return
 		}
@@ -1256,7 +1535,11 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	}
 	defer func() {
 		if !success {
-			hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, sentryStackAddr, sysmsg.PerThreadSharedStackSize, 0)
+			if errno := hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, sentryStackAddr, sysmsg.PerThreadSharedStackSize, 0); errno != 0 {
+				p.Warningf("failed to unmap the sysmsg stack from the Sentry: %v", errno)
+			} else {
+				sentryStackUnmapped = true
+			}
 		}
 	}()
 

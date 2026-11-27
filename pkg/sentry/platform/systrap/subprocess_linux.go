@@ -33,13 +33,10 @@ import (
 //
 // Precondition: the runtime OS thread must be locked.
 func createStub() (*thread, error) {
-	// When creating the new child process, we specify SIGKILL as the
-	// signal to deliver when the child exits. We never expect a subprocess
-	// to exit; they are pooled and reused. This is done to ensure that if
-	// a subprocess is OOM-killed, this process (and all other stubs,
-	// transitively) will be killed as well. It's simply not possible to
-	// safely handle a single stub getting killed: the exact state of
-	// execution is unknown and not recoverable.
+	// The child uses SIGCHLD as its exit signal. With CLONE_PARENT the
+	// Sentry is the parent of every stub process, so a stub that exits
+	// does not kill the Sentry. The pool reaps dead stubs and destroys
+	// expired ones. A SIGKILL exit signal would kill the Sentry instead.
 	t, err := attachedThread(unix.CLONE_FILES | uintptr(unix.SIGCHLD))
 	if err != nil {
 		return nil, err
@@ -242,7 +239,12 @@ func (t *thread) createStub() (*thread, error) {
 func (s *subprocess) createStub() (*thread, error) {
 	req := requestStub{}
 	req.done = make(chan *thread, 1)
-	s.requests <- req
+	if err := s.withAliveRLock(func() error {
+		s.requests <- req
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 
 	childT := <-req.done
 	if childT == nil {

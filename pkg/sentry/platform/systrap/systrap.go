@@ -44,10 +44,12 @@
 //	subprocessPool.mu
 //		subprocess.mu
 //
-//	subprocess.aliveMu
-//		subprocess.syscallThreadMu
-//		subprocess.sysmsgThreadsMu
-//		subprocess.kickSysmsgMu
+//	reapMu
+//		subprocess.interruptMu
+//			subprocess.aliveMu
+//				subprocess.syscallThreadMu
+//				subprocess.sysmsgThreadsMu
+//				subprocess.kickSysmsgMu
 //
 // +checkalignedignore
 package systrap
@@ -64,6 +66,7 @@ import (
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -328,6 +331,8 @@ func New(opts platform.Options) (*Systrap, error) {
 		// copies deepSleepTimeout into the stub.
 		initSleepTimeouts()
 
+		initReapsOrphans()
+
 		// Initialize the stub.
 		stubInit()
 		opts.StartupTimer.Reached("systrap stub initialized")
@@ -345,6 +350,15 @@ func New(opts platform.Options) (*Systrap, error) {
 		source.DecRef(nil)
 
 		globalPool.source = source
+		switch {
+		case opts.SubprocessPoolTTL <= 0:
+		case !reapsOrphans.Load():
+			// Destroyed subprocesses cannot be reaped fully, so their
+			// resources would leak on each expiry.
+			log.Warningf("Subprocess pool TTL is disabled: the Sentry is not PID 1 or a child subreaper")
+		default:
+			go globalPool.expireIdle(opts.SubprocessPoolTTL) // S/R-SAFE: Platform-related.
+		}
 
 		initSysmsgThreadPriority()
 
