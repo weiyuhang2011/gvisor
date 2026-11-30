@@ -310,16 +310,34 @@ def load_and_modify_containerd_toml(path: str) -> tuple:
         version = cfg["version"]
     except KeyError:
         version = 1
-    if version != 2:
+    if version < 2:
         print("unsupported version of containerd config, please update containerd to > v1.3.0")
         sys.exit(1)
-    try:
-        containerd_config = cfg["plugins"]["io.containerd.grpc.v1.cri"]["containerd"]
-        runtimes = containerd_config["runtimes"]
-    except KeyError:
-        print("no expected config of v2 version exist")
+    # The CRI runtime config lives under a different plugin depending on the
+    # config version: "io.containerd.grpc.v1.cri" for version 2, and
+    # "io.containerd.cri.v1.runtime" for version 3+ (containerd 2.x). Prefer the
+    # key matching the version, then fall back to the other.
+    cri_plugin_keys = ["io.containerd.cri.v1.runtime", "io.containerd.grpc.v1.cri"]
+    if version < 3:
+        cri_plugin_keys.reverse()
+    containerd_config = None
+    for key in cri_plugin_keys:
+        try:
+            candidate = cfg["plugins"][key]["containerd"]
+        except (KeyError, TypeError):
+            continue
+        # Prefer a section that already lists runtimes; keep the first existing
+        # section as a fallback to create the runtimes table in.
+        if containerd_config is None:
+            containerd_config = candidate
+        if candidate.get("runtimes"):
+            containerd_config = candidate
+            break
+    if containerd_config is None:
+        print("no CRI runtime config found under io.containerd.cri.v1.runtime or io.containerd.grpc.v1.cri")
         print("try 'containerd config dump >/etc/containerd/config.toml' and rerun this script")
         sys.exit(1)
+    runtimes = containerd_config.setdefault("runtimes", {})
 
     # Check if any runtime needs to be added or updated.
     # Use subset matching: only check if the target fields are correctly set,
@@ -336,6 +354,16 @@ def load_and_modify_containerd_toml(path: str) -> tuple:
             if not _is_subset(runtime_config, existing):
                 changed = True
                 _deep_merge(existing, runtime_config)
+
+    # `containerd config dump` can carry legacy short-form disabled plugin names
+    # (e.g. "restart") that containerd 2.x rejects as invalid plugin URIs, which
+    # would stop it from starting. Drop any entry that is not a full URI.
+    disabled = cfg.get("disabled_plugins")
+    if disabled:
+        kept = [p for p in disabled if len(p.split(".")) >= 4]
+        if kept != disabled:
+            cfg["disabled_plugins"] = kept
+            changed = True
 
     return cfg, changed
 
