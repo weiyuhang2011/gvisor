@@ -109,6 +109,7 @@ go_test(
     name = "nvproxy_test",
     srcs = [
         "nvproxy_test.go",
+        "procfs_test.go",
         "profiling_test.go",
     ],
     embed = [":nvproxy"],
@@ -117,8 +118,10 @@ go_test(
         "//pkg/context",
         "//pkg/log",
         "//pkg/seccomp",
+        "//pkg/sentry/contexttest",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/devices/nvproxy/nvprofiling",
+        "//pkg/sentry/vfs",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
