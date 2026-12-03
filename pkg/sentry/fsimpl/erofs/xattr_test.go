@@ -195,6 +195,24 @@ func TestUserXattrsNeedReadPermission(t *testing.T) {
 	}
 }
 
+func TestUserXattrOnUnreadableFIFO(t *testing.T) {
+	data := newXattrTestImage([]testXattr{{index: testXattrIndexUser, name: "u", value: "value"}})
+	body := data[testFileNid<<erofs.InodeSlotBits:]
+	var ino erofs.InodeCompact
+	ino.UnmarshalUnsafe(body)
+	ino.Mode = linux.S_IFIFO
+	ino.MarshalUnsafe(body)
+	ctx, vfsObj, root := mountTestImage(t, data)
+	user := auth.NewUserCredentials(1000, 1000, nil, nil, auth.CredentialsFromContext(ctx).UserNamespace)
+	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("file")}
+	if names, err := vfsObj.ListXattrAt(ctx, user, pop, 0); err != nil || !slices.Equal(names, []string{"user.u"}) {
+		t.Errorf("ListXattrAt() = %q, %v, want [user.u], nil", names, err)
+	}
+	if _, err := vfsObj.GetXattrAt(ctx, user, pop, &vfs.GetXattrOptions{Name: "user.u"}); !linuxerr.Equals(linuxerr.ENODATA, err) {
+		t.Errorf("GetXattrAt(user.u) error = %v, want ENODATA", err)
+	}
+}
+
 func TestXattrsWithoutEntries(t *testing.T) {
 	ctx, vfsObj, rootVD := mountTestImage(t, newXattrTestImage(nil))
 	creds := auth.CredentialsFromContext(ctx)

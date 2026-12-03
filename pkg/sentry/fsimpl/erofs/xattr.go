@@ -43,6 +43,9 @@ func (i *inode) listXattr(creds *auth.Credentials) ([]string, error) {
 
 // getXattr returns the value of an xattr that creds can read.
 func (i *inode) getXattr(creds *auth.Credentials, opts vfs.GetXattrOptions) (string, error) {
+	if err := vfs.CheckXattrPermissions(creds, vfs.MayRead, linux.FileMode(i.Mode()), auth.KUID(i.UID()), opts.Name); err != nil {
+		return "", err
+	}
 	if vfs.XattrReadNeedsFilePermission(opts.Name) {
 		if err := i.checkPermissions(creds, vfs.MayRead); err != nil {
 			return "", err
@@ -50,9 +53,6 @@ func (i *inode) getXattr(creds *auth.Credentials, opts vfs.GetXattrOptions) (str
 	}
 	if strings.HasPrefix(opts.Name, linux.XATTR_SYSTEM_PREFIX) {
 		return vfs.ACLGetXattr(creds, &opts, linux.FileMode(i.Mode()), nil, nil)
-	}
-	if err := vfs.CheckXattrPermissions(creds, vfs.MayRead, linux.FileMode(i.Mode()), auth.KUID(i.UID()), opts.Name); err != nil {
-		return "", err
 	}
 	value, err := i.Xattr(opts.Name)
 	if err != nil {
