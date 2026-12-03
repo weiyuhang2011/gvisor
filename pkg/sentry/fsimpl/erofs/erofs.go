@@ -461,6 +461,9 @@ func (i *inode) statTo(stat *linux.Statx) {
 	stat.Ctime = stat.Mtime
 	stat.DevMajor = linux.UNNAMED_MAJOR
 	stat.DevMinor = i.fs.devMinor
+	major, minor := linux.DecodeDeviceID(i.Rdev())
+	stat.RdevMajor = uint32(major)
+	stat.RdevMinor = minor
 }
 
 func (i *inode) fileType() uint16 {

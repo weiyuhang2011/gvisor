@@ -102,6 +102,46 @@ func openTestFile(t *testing.T, image []byte) *regularFileFD {
 	return vfsfd.Impl().(*regularFileFD)
 }
 
+func TestStatRdev(t *testing.T) {
+	for _, layout := range []uint16{erofs.InodeLayoutCompact, erofs.InodeLayoutExtended} {
+		for _, tc := range []struct {
+			name              string
+			mode              uint16
+			raw, major, minor uint32
+		}{
+			{"char", linux.S_IFCHR, 0x103, 1, 3},
+			{"block", linux.S_IFBLK, 0x123abc45, 0xabc, 0x12345},
+			{"whiteout", linux.S_IFCHR, 0, 0, 0},
+			{"regular", linux.S_IFREG, 4, 0, 0},
+		} {
+			t.Run(fmt.Sprintf("layout=%d/%s", layout, tc.name), func(t *testing.T) {
+				image := newTestImage(0, erofs.InodeCompact{})
+				const nid = testFileNid + 1
+				body := image[nid<<erofs.InodeSlotBits:]
+				if layout == erofs.InodeLayoutCompact {
+					ino := erofs.InodeCompact{Mode: tc.mode, Nlink: 1, RawBlockAddr: tc.raw}
+					ino.MarshalUnsafe(body)
+				} else {
+					ino := erofs.InodeExtended{Format: layout, Mode: tc.mode, Nlink: 1, RawBlockAddr: tc.raw}
+					ino.MarshalUnsafe(body)
+				}
+				ctx, _, root := mountTestImage(t, image)
+				fs := root.Mount().Filesystem().Impl().(*filesystem)
+				ino, err := fs.getInode(nid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ino.DecRef(ctx)
+				var st linux.Statx
+				ino.statTo(&st)
+				if st.RdevMajor != tc.major || st.RdevMinor != tc.minor {
+					t.Errorf("statTo rdev = %d:%d, want %d:%d", st.RdevMajor, st.RdevMinor, tc.major, tc.minor)
+				}
+			})
+		}
+	}
+}
+
 func TestReadSpansInlineTail(t *testing.T) {
 	size := int64(hostarch.PageSize) + 904
 	for _, useRead := range []bool{false, true} {

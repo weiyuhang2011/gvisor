@@ -588,6 +588,10 @@ func (i *Image) Inode(nid uint64) (Inode, error) {
 
 	blockSize := uint64(i.BlockSize())
 	inode.blocks = (inode.size + (blockSize - 1)) / blockSize
+	if inode.IsCharDev() || inode.IsBlockDev() {
+		// Both inode layouts store the device ID in the block address field.
+		inode.rdev = rawBlockAddr
+	}
 
 	// Inline data and the chunk map follow the inode's extended attributes.
 	xattrSize := xattrIbodySize(inode.xattrCount)
@@ -663,6 +667,7 @@ type Inode struct {
 	uid        uint32
 	gid        uint32
 	nlink      uint32
+	rdev       uint32
 }
 
 // bitRange returns the bits within the range [bit, bit+bits) in value.
@@ -728,6 +733,11 @@ func (i *Inode) Size() uint64 {
 // Nlink returns the number of hard links.
 func (i *Inode) Nlink() uint32 {
 	return i.nlink
+}
+
+// Rdev returns the encoded device ID for device nodes, or zero for other inodes.
+func (i *Inode) Rdev() uint32 {
+	return i.rdev
 }
 
 // Mtime returns the time of last modification.
