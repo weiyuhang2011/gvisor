@@ -55,13 +55,15 @@ type inode struct {
 
 	// nodeID is a unique id which identifies the inode between userspace and
 	// the sentry. generation is used to distinguish inodes in case of nodeID
-	// reuse. Both are immutable.
+	// reuse. fileType is the file's type bits (S_IFMT). All three are
+	// immutable, so fileType is read without attrMu.
 	nodeID     uint64
 	generation uint64
+	fileType   uint32
 
 	// landlock locates the Landlock object of this inode in fs.landlock by
-	// (nodeID, generation), so that the object outlives the inode. landlock
-	// is immutable after init.
+	// landlockKey, so that the object outlives the inode. landlock is
+	// immutable after init.
 	landlock vfs.LandlockKeySlot
 
 	// entryTime is the time at which the entry must be revalidated. Reading
@@ -180,7 +182,8 @@ func (i *inode) touchAtime() {
 // +checklocks:i.attrMu
 func (i *inode) init(creds *auth.Credentials, devMajor, devMinor uint32, nodeid uint64, mode linux.FileMode, nlink uint32) {
 	i.nodeID = nodeid
-	i.landlock = i.fs.landlock.Slot(landlockKey{nodeID: nodeid, generation: i.generation})
+	i.fileType = uint32(mode) & linux.S_IFMT
+	i.landlock = i.fs.landlock.Slot(landlockKey{nodeID: nodeid, generation: i.generation, fileType: i.fileType})
 	i.ino.Store(nodeid)
 	i.mode.Store(uint32(mode))
 	i.uid.Store(uint32(creds.FilesystemKUID))
@@ -196,12 +199,15 @@ func (i *inode) init(creds *auth.Credentials, devMajor, devMinor uint32, nodeid 
 
 // landlockKey identifies a FUSE file to Landlock in filesystem.landlock. A
 // node ID that the server reuses after forgetting the node comes with a new
-// generation, and so is a different file.
+// generation, and so is a different file. fileType distinguishes a node ID and
+// generation that a server reuses for a file of a different type, which Linux
+// treats as a different inode.
 //
 // +stateify savable
 type landlockKey struct {
 	nodeID     uint64
 	generation uint64
+	fileType   uint32
 }
 
 // LandlockSlot implements kernfs.Inode.LandlockSlot.
@@ -209,12 +215,63 @@ func (i *inode) LandlockSlot() vfs.LandlockSlot {
 	return &i.landlock
 }
 
+// fuseLandlockLayerKey identifies a FUSE file across its dentries when it is a
+// layer of a stacking filesystem. Every lookup instantiates a new dentry and
+// inode, so hard links share only the server's node ID, generation, and file
+// type; the filesystem pointer keeps files of different FUSE mounts distinct.
+//
+// +stateify savable
+type fuseLandlockLayerKey struct {
+	fs         *filesystem
+	nodeID     uint64
+	generation uint64
+	fileType   uint32
+}
+
+// LandlockLayerKey implements kernfs.inodeLandlockLayerKeyProvider, so that an
+// overlay keys a FUSE lower file's Landlock object by the file's identity and
+// maps its hard links to one object.
+func (i *inode) LandlockLayerKey() any {
+	return fuseLandlockLayerKey{fs: i.fs, nodeID: i.nodeID, generation: i.generation, fileType: i.fileType}
+}
+
+// ReleaseCreateHandle sends FUSE_RELEASE for the file handle that FUSE_CREATE
+// returned, unless Open has taken it. flags are the flags of the open that
+// created the file.
+func (i *inode) ReleaseCreateHandle(ctx context.Context, flags uint32) {
+	// Another task may open the new file concurrently. Open takes the handle
+	// with attrMu locked, so exactly one of them owns it.
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	if !i.fh.new {
+		return
+	}
+	i.fh.new = false
+	if i.fs.conn.noOpen {
+		return
+	}
+	// Like Linux's fuse_create_open(), release with the open flags, without
+	// O_NOCTTY. FUSE_CREATE only creates regular files, so this is never
+	// FUSE_RELEASEDIR.
+	in := linux.FUSEReleaseIn{
+		Fh:    i.fh.handle,
+		Flags: flags &^ linux.O_NOCTTY,
+	}
+	// As in fileDescription.Release, FUSE_RELEASE is a forced background
+	// request.
+	req := i.fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), i.nodeID, linux.FUSE_RELEASE, &in)
+	req.force = true
+	i.fs.conn.CallAsync(ctx, req)
+}
+
 // SameFile returns true if i and other represent one file. Each lookup
 // instantiates a new inode, so the names of a file with hard links have
-// separate inodes with the same node ID and generation.
+// separate inodes with the same node ID, generation, and file type. A node ID
+// and generation that the server reuses for a different file type name
+// different files, matching how Landlock keys them.
 func (i *inode) SameFile(other kernfs.Inode) bool {
 	o, ok := other.(*inode)
-	return ok && o.fs == i.fs && o.nodeID == i.nodeID && o.generation == i.generation
+	return ok && o.fs == i.fs && o.nodeID == i.nodeID && o.generation == i.generation && o.fileType == i.fileType
 }
 
 // DecRef implements kernfs.Inode.DecRef.

@@ -22,6 +22,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -57,6 +58,7 @@
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -66,6 +68,10 @@
 
 #ifndef RENAME_EXCHANGE
 #define RENAME_EXCHANGE (1 << 1)
+#endif
+
+#ifndef FSCONFIG_SET_FLAG
+#define FSCONFIG_SET_FLAG 0
 #endif
 
 namespace gvisor {
@@ -641,7 +647,10 @@ TEST(LandlockV1Test, RenameOverNonEmptyDirReportsEaccesNotEnotempty) {
     ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_READ_FILE);
     _exit(ClassifyErrno(rename(src.c_str(), dst.c_str())));
   }));
-  ASSERT_TRUE(WIFEXITED(control) && WEXITSTATUS(control) == kErrNotempty)
+  // A rename onto a non-empty directory is ENOTEMPTY on tmpfs and ext4 but
+  // EEXIST on XFS; POSIX allows either.
+  ASSERT_TRUE(WIFEXITED(control) && (WEXITSTATUS(control) == kErrNotempty ||
+                                     WEXITSTATUS(control) == kErrExist))
       << "control exit status " << control;
 
   int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
@@ -943,6 +952,72 @@ TEST(LandlockV1Test, RuleSurvivesUnlinkOfOneHardLink) {
       << "exit status " << status;
 }
 
+// A rule keeps naming the file across a checkpoint after the name that it was
+// added through is removed, as long as another hard link of the file remains.
+TEST(LandlockV1Test, RuleSurvivesUnlinkOfOneHardLinkAcrossCheckpoint) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  static std::string first;
+  first = file.release();
+  static std::string second;
+  second = JoinPath(dir.path(), "second");
+  ASSERT_THAT(link(first.c_str(), second.c_str()), SyscallSucceeds());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_READ_FILE, first,
+                  LANDLOCK_ACCESS_FS_READ_FILE);
+    if (unlink(first.c_str()) != 0) {
+      _exit(kSetup);
+    }
+    if (TryReadOpen(second) != kAllowed) {
+      _exit(kOther);
+    }
+    MaybeSave();
+    _exit(TryReadOpen(second));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
+// The same holds if the sandbox has not looked up the other hard link, which
+// is in the same directory, since its dentry left the dentry cache.
+TEST(LandlockV1Test, RuleSurvivesUnlinkAcrossCheckpointWithUncachedLink) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  static std::string first;
+  static std::string second;
+  first = JoinPath(dir.path(), "first");
+  second = JoinPath(dir.path(), "second");
+  ASSERT_NO_ERRNO(Open(first, O_CREAT | O_WRONLY | O_CLOEXEC, 0644));
+  ASSERT_THAT(link(first.c_str(), second.c_str()), SyscallSucceeds());
+  // Create more files than gofer caches dentries for by default, so that the
+  // dentry of the second link is evicted. Each save would checkpoint the
+  // sandbox, so don't save while creating them.
+  {
+    const DisableSave ds;
+    const TempPath filler = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    for (int i = 0; i < 3000; ++i) {
+      ASSERT_NO_ERRNO(Open(JoinPath(filler.path(), absl::StrCat(i)),
+                           O_CREAT | O_WRONLY | O_CLOEXEC, 0644));
+    }
+  }
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_READ_FILE, first,
+                  LANDLOCK_ACCESS_FS_READ_FILE);
+    if (unlink(first.c_str()) != 0) {
+      _exit(kSetup);
+    }
+    MaybeSave();
+    _exit(TryReadOpen(second));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
 TEST(LandlockV1Test, OpenCreatOnExistingFileDoesNotRequireMakeReg) {
   SKIP_IF(LandlockAbiVersion() < 1);
 
@@ -1156,31 +1231,6 @@ TEST(LandlockV1Test, PivotRootWithNonDirectoryNewRootReportsEnotdirNotEperm) {
     _exit(ClassifyErrno(PivotRoot(nondir, dir)));
   }));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrNotdir)
-      << "exit status " << status;
-}
-
-TEST(LandlockV1Test, MoveMountResolvesTargetBeforeSource) {
-  SKIP_IF(LandlockAbiVersion() < 1);
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-  MoveMount(-1, "", -1, "", 0);
-  SKIP_IF(errno == ENOSYS);
-
-  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  const TempPath file =
-      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(root.path()));
-  const std::string bad_source = JoinPath(file.path(), "x");
-  const std::string missing_target = JoinPath(root.path(), "missing");
-
-  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
-    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
-    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
-                0);
-
-    ApplyFsPolicy(kFsAccessV1, root.path(), kFsAccessV1);
-    _exit(ClassifyErrno(
-        MoveMount(AT_FDCWD, bad_source, AT_FDCWD, missing_target, 0)));
-  }));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrNoent)
       << "exit status " << status;
 }
 
@@ -1677,8 +1727,12 @@ TEST(LandlockV1Test, TiocgptpeerChecksOpenRightsUnlessOPath) {
 #endif
 
 TEST(LandlockV1Test, FsconfigReconfigureDeniedWhenDomainActive) {
-  SKIP_IF(LandlockAbiVersion() < 1);
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // An fsopen(2) descriptor is not save-safe in gVisor: fsconfigfd.Fd is
+  // saved with a vfs.GetFilesystemOptions in its context, which the state
+  // package cannot encode, so a cooperative save while one is open fails the
+  // whole run. That is a pre-existing fsconfigfd issue, not a Landlock one.
   const DisableSave ds;
 
   int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
@@ -1690,18 +1744,32 @@ TEST(LandlockV1Test, FsconfigReconfigureDeniedWhenDomainActive) {
                 0) != 0) {
       _exit(kUnsupported);
     }
+    // fsmount(2) leaves the context ready to reconfigure the superblock it
+    // created, which is the only way to reach FSCONFIG_CMD_RECONFIGURE
+    // without fspick(2).
     int mount_fd = syscall(SYS_fsmount, fs_fd, 0, 0);
     if (mount_fd < 0) {
       _exit(kUnsupported);
     }
 
+    // The domain handles a right that no reconfiguration could ever need, to
+    // show that the denial does not depend on the rights it handles.
     EnforceOrDie(CreateRuleset(LANDLOCK_ACCESS_FS_MAKE_DIR));
 
-    _exit(ClassifyMount(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_RECONFIGURE,
-                                nullptr, nullptr, 0)));
+    int rc = syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_RECONFIGURE, nullptr,
+                     nullptr, 0);
+    TEST_PCHECK(rc == -1 && errno == EPERM);
+    rc = syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_RECONFIGURE, nullptr,
+                 nullptr, 0);
+    TEST_PCHECK(rc == -1 && errno == EBUSY);
+    rc = syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_FLAG, "ro", nullptr, 0);
+    TEST_PCHECK(rc == -1 && errno == EBUSY);
+    close(mount_fd);
+    close(fs_fd);
+    _exit(kAllowed);
   }));
   SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kEperm)
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
       << "exit status " << status;
 }
 
@@ -2446,7 +2514,10 @@ TEST(LandlockV1Test, RenameOntoAncestorIsEnotemptyBeforeLandlock) {
                             LANDLOCK_ACCESS_FS_REMOVE_DIR);
     _exit(ClassifyErrno(rename(src.c_str(), dst.c_str())));
   }));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrNotempty)
+  // A non-empty rename target is ENOTEMPTY on tmpfs and ext4 but EEXIST on
+  // XFS; POSIX allows either, and both precede the Landlock check here.
+  EXPECT_TRUE(WIFEXITED(status) && (WEXITSTATUS(status) == kErrNotempty ||
+                                    WEXITSTATUS(status) == kErrExist))
       << "exit status " << status;
 }
 
@@ -4576,6 +4647,419 @@ TEST(LandlockV1Test, OverlayWorkdirOverlappingUpperdirKeepsUpperFiles) {
           << layout.name << (landlocked ? ", landlocked" : "")
           << ": exit status " << status;
     }
+  }
+}
+
+// Linux creates the file before it checks the rights to open it, so a rule
+// that grants only LANDLOCK_ACCESS_FS_MAKE_REG lets the creation through, the
+// open fails with EACCES, and the new empty file stays in place.
+TEST(LandlockV1Test, OpenDeniedAfterCreateLeavesNewFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  static std::string target;
+  static std::string parent;
+  target = JoinPath(dir.path(), "newfile");
+  parent = dir.path();
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicy(kFsAccessV1, parent, LANDLOCK_ACCESS_FS_MAKE_REG);
+    int fd = open(target.c_str(), O_WRONLY | O_CREAT, 0600);
+    ChildResult result = ClassifyFs(fd);
+    if (fd >= 0) {
+      close(fd);
+    }
+    struct stat st;
+    if (stat(target.c_str(), &st) < 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != 0) {
+      _exit(kSetup);
+    }
+    _exit(result);
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+}
+
+// A file that stays in place after its open is denied is visible to
+// getdents(2), also if the parent directory was read before.
+TEST(LandlockV1Test, OpenDeniedAfterCreateLeavesNewFileVisibleInReaddir) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  static std::string target;
+  static std::string parent;
+  target = JoinPath(dir.path(), "newfile");
+  parent = dir.path();
+
+  {
+    const FileDescriptor dfd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+    char buf[4096];
+    ASSERT_THAT(syscall(SYS_getdents64, dfd.get(), buf, sizeof(buf)),
+                SyscallSucceeds());
+  }
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_MAKE_REG |
+                                LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                LANDLOCK_ACCESS_FS_READ_DIR);
+    AddPathRule(ruleset, parent,
+                LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_READ_DIR);
+    EnforceOrDie(ruleset);
+    int fd = open(target.c_str(), O_WRONLY | O_CREAT, 0600);
+    ChildResult result = ClassifyFs(fd);
+    if (fd >= 0) {
+      close(fd);
+    }
+    int dfd = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) {
+      _exit(kSetup);
+    }
+    struct linux_dirent64 {
+      ino64_t d_ino;
+      off64_t d_off;
+      unsigned short d_reclen;
+      unsigned char d_type;
+      char d_name[];
+    };
+    char buf[4096];
+    bool found = false;
+    ssize_t n;
+    while ((n = syscall(SYS_getdents64, dfd, buf, sizeof(buf))) > 0) {
+      for (ssize_t pos = 0; pos < n;) {
+        auto* d = reinterpret_cast<linux_dirent64*>(buf + pos);
+        if (strcmp(d->d_name, "newfile") == 0) {
+          found = true;
+        }
+        pos += d->d_reclen;
+      }
+    }
+    close(dfd);
+    if (n < 0 || !found) {
+      _exit(kSetup);
+    }
+    _exit(result);
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+}
+
+// The creation of a file whose open is then denied generates IN_CREATE and
+// changes the times of the parent directory.
+TEST(LandlockV1Test, DeniedCreateStillNotifiesAndUpdatesDirTimes) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  static std::string parent;
+  static std::string target;
+  parent = dir.path();
+  target = JoinPath(dir.path(), "new");
+
+  const int raw_ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  ASSERT_THAT(raw_ifd, SyscallSucceeds());
+  const FileDescriptor ifd(raw_ifd);
+  ASSERT_THAT(inotify_add_watch(ifd.get(), parent.c_str(), IN_CREATE),
+              SyscallSucceeds());
+  struct stat before;
+  ASSERT_THAT(stat(parent.c_str(), &before), SyscallSucceeds());
+  absl::SleepFor(absl::Milliseconds(10));
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                  parent, LANDLOCK_ACCESS_FS_MAKE_REG);
+    _exit(ClassifyFs(open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600)));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+
+  struct stat st;
+  ASSERT_THAT(stat(target.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+
+  char buf[4096];
+  const ssize_t n = read(ifd.get(), buf, sizeof(buf));
+  ASSERT_THAT(n, SyscallSucceeds());
+  bool found = false;
+  for (ssize_t off = 0; off < n;) {
+    auto* ev = reinterpret_cast<struct inotify_event*>(buf + off);
+    if (ev->mask & IN_CREATE) {
+      found = true;
+    }
+    off += sizeof(struct inotify_event) + ev->len;
+  }
+  EXPECT_TRUE(found) << "IN_CREATE was not queued";
+
+  // Directory timestamp granularity varies across filesystems, so poll for a
+  // visible change.
+  struct stat after;
+  bool mtime_changed = false;
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_THAT(stat(parent.c_str(), &after), SyscallSucceeds());
+    if (after.st_mtim.tv_sec != before.st_mtim.tv_sec ||
+        after.st_mtim.tv_nsec != before.st_mtim.tv_nsec) {
+      mtime_changed = true;
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  EXPECT_TRUE(mtime_changed) << "directory mtime did not change";
+  EXPECT_TRUE(after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+              after.st_ctim.tv_nsec != before.st_ctim.tv_nsec);
+}
+
+// A rule added through an FD opened on a special file names the file at the
+// path that the FD was opened at, also on overlay, which opens the FD at a
+// layer file. A read open of the path matches the rule, while O_RDWR, which
+// also needs LANDLOCK_ACCESS_FS_WRITE_FILE, is denied.
+TEST(LandlockV1Test, RuleOnSpecialFileFdNamesOverlayFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  static std::string target;
+  target = JoinPath(dir.path(), "fifo");
+  ASSERT_THAT(mkfifo(target.c_str(), 0600), SyscallSucceeds());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    int fd = open(target.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+      _exit(kSetup);
+    }
+    int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE |
+                                LANDLOCK_ACCESS_FS_WRITE_FILE);
+    landlock_path_beneath_attr attr = {};
+    attr.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE;
+    attr.parent_fd = fd;
+    if (landlock_add_rule(ruleset, LANDLOCK_RULE_PATH_BENEATH, &attr, 0) != 0) {
+      _exit(kSetup);
+    }
+    EnforceOrDie(ruleset);
+    int rofd = open(target.c_str(), O_RDONLY | O_NONBLOCK);
+    if (rofd < 0) {
+      _exit(kOther);
+    }
+    close(rofd);
+    _exit(ClassifyFs(open(target.c_str(), O_RDWR | O_NONBLOCK)));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+}
+
+// A rule added through an FD opened on an overlay special file, or through an
+// O_PATH FD derived from it through /proc/self/fd, names the overlay file and
+// not the layer file.
+TEST(LandlockV1Test, RuleFromProcFdNamesOverlaySpecialFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+
+  const TempPath base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string root = base.path();
+  const std::string lower = JoinPath(root, "lower");
+  const std::string upper = JoinPath(root, "upper");
+  const std::string work = JoinPath(root, "work");
+  const std::string merged = JoinPath(root, "merged");
+  const std::string data =
+      "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work;
+
+  for (const bool derive_rule : {false, true}) {
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+      TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                  0);
+      TEST_PCHECK(mount("tmpfs", root.c_str(), "tmpfs", 0, nullptr) == 0);
+      TEST_PCHECK(mkdir(lower.c_str(), 0777) == 0);
+      TEST_PCHECK(mkdir(upper.c_str(), 0777) == 0);
+      TEST_PCHECK(mkdir(work.c_str(), 0777) == 0);
+      TEST_PCHECK(mkdir(merged.c_str(), 0777) == 0);
+      TEST_PCHECK(mkfifo(JoinPath(lower, "fifo").c_str(), 0600) == 0);
+      if (mount("overlay", merged.c_str(), "overlay", 0, data.c_str()) != 0) {
+        _exit(kUnsupported);
+      }
+      const std::string fifo = JoinPath(merged, "fifo");
+      const std::string layer_fifo = JoinPath(lower, "fifo");
+
+      int fd = open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+      if (fd < 0) {
+        _exit(kSetup);
+      }
+      const std::string proc_path = absl::StrCat("/proc/self/fd/", fd);
+
+      int rule_fd = fd;
+      if (derive_rule) {
+        rule_fd = open(proc_path.c_str(), O_PATH | O_CLOEXEC);
+        if (rule_fd < 0) {
+          _exit(kSetup);
+        }
+      }
+      int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE);
+      landlock_path_beneath_attr attr = {};
+      attr.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE;
+      attr.parent_fd = rule_fd;
+      if (landlock_add_rule(ruleset, LANDLOCK_RULE_PATH_BENEATH, &attr, 0) !=
+          0) {
+        _exit(kSetup);
+      }
+      EnforceOrDie(ruleset);
+
+      int rofd = open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+      if (rofd < 0) {
+        _exit(kOther);
+      }
+      close(rofd);
+      rofd = open(proc_path.c_str(), O_RDONLY | O_NONBLOCK);
+      if (rofd < 0) {
+        _exit(kOther);
+      }
+      close(rofd);
+      _exit(ClassifyErrno(open(layer_fifo.c_str(), O_RDONLY | O_NONBLOCK)));
+    }));
+    SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
+        << "derive_rule=" << derive_rule << ", exit status " << status;
+  }
+}
+
+TEST(LandlockV1Test, MoveMountResolvesTargetBeforeSource) {
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  MoveMount(-1, "", -1, "", 0);
+  SKIP_IF(errno == ENOSYS);
+
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(root.path()));
+  const std::string bad_source = JoinPath(file.path(), "x");  // ENOTDIR
+  const std::string missing_target =
+      JoinPath(root.path(), "missing");  // ENOENT
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+
+    ApplyFsPolicy(kFsAccessV1, root.path(), kFsAccessV1);
+    _exit(ClassifyErrno(
+        MoveMount(AT_FDCWD, bad_source, AT_FDCWD, missing_target, 0)));
+  }));
+  // move_mount(2) resolves its target path before its source path, so the
+  // missing target's ENOENT wins over the bad source's ENOTDIR, and the
+  // policy's EACCES never appears. Linux resolved the source first before 6.15,
+  // so a native kernel may instead report the source's ENOTDIR.
+  ASSERT_TRUE(WIFEXITED(status)) << "exit status " << status;
+  if (IsRunningOnGvisor()) {
+    EXPECT_EQ(WEXITSTATUS(status), kErrNoent) << "exit status " << status;
+  } else {
+    EXPECT_TRUE(WEXITSTATUS(status) == kErrNoent ||
+                WEXITSTATUS(status) == kErrNotdir)
+        << "exit status " << status;
+  }
+}
+
+TEST(LandlockV1Test, MountBadPointersReportEfaultBeforeDomainDenial) {
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath mnt_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(root.path()));
+  const std::string target = mnt_dir.path();
+  const std::string missing = JoinPath(root.path(), "missing");
+  auto mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  ASSERT_THAT(mprotect(static_cast<char*>(mapping.ptr()) + kPageSize, kPageSize,
+                       PROT_NONE),
+              SyscallSucceeds());
+  memset(mapping.ptr(), 'x', kPageSize);
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+
+    ApplyFsPolicyDenyingAll(kFsAccessV1);
+    // Bad source and type pointers are caught by the copies that precede
+    // the target resolution and the hook.
+    if (ClassifyErrno(mount(reinterpret_cast<const char*>(1), target.c_str(),
+                            "tmpfs", 0, nullptr)) != kErrFault) {
+      _exit(kErrUnexpected);
+    }
+    if (ClassifyErrno(mount("none", target.c_str(),
+                            reinterpret_cast<const char*>(1), 0, nullptr)) !=
+        kErrFault) {
+      _exit(kErrUnexpected);
+    }
+    // The type copy precedes both the source copy and target resolution. A
+    // full page without a NUL makes copy_mount_string() fail with EINVAL,
+    // which therefore outranks a bad source pointer and a missing target.
+    if (mount(reinterpret_cast<const char*>(1), target.c_str(),
+              static_cast<const char*>(mapping.ptr()), 0, nullptr) != -1 ||
+        errno != EINVAL) {
+      _exit(kErrUnexpected);
+    }
+    if (ClassifyErrno(mount("none", missing.c_str(),
+                            reinterpret_cast<const char*>(1), 0, nullptr)) !=
+        kErrFault) {
+      _exit(kErrUnexpected);
+    }
+    if (ClassifyErrno(mount(reinterpret_cast<const char*>(1), target.c_str(),
+                            "tmpfs", MS_BIND, nullptr)) != kErrFault) {
+      _exit(kErrUnexpected);
+    }
+    // copy_mount_options() accepts a full page without a NUL terminator, and
+    // also accepts the final byte of a readable page adjacent to PROT_NONE.
+    // Both reach the Landlock hook and report the domain's EPERM.
+    if (ClassifyErrno(mount("none", target.c_str(), "tmpfs", MS_REMOUNT,
+                            mapping.ptr())) != kErrPerm) {
+      _exit(kErrUnexpected);
+    }
+    const char* partial_data =
+        static_cast<char*>(mapping.ptr()) + kPageSize - 1;
+    if (ClassifyErrno(mount("none", target.c_str(), "tmpfs", MS_REMOUNT,
+                            partial_data)) != kErrPerm) {
+      _exit(kErrUnexpected);
+    }
+    // Valid arguments reach the hook and are denied by the domain.
+    _exit(ClassifyErrno(mount("none", target.c_str(), "tmpfs", 0, nullptr)));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrPerm)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, MountNoUserPreservesErrorOrdering) {
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  const std::string missing = JoinPath(dir.path(), "missing");
+  const std::string notdir = JoinPath(file.path(), "child");
+  constexpr unsigned long kNoUser = 1UL << 31;
+
+  for (bool restricted : {false, true}) {
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      if (restricted) {
+        ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_MAKE_DIR);
+      }
+      for (unsigned long flags :
+           {kNoUser, kNoUser | MS_BIND, kNoUser | MS_REMOUNT}) {
+        int rc = mount("none", dir.path().c_str(), "tmpfs", flags, nullptr);
+        TEST_PCHECK(rc == -1 && errno == EINVAL);
+      }
+      int rc = mount("none", missing.c_str(), "tmpfs", kNoUser, nullptr);
+      TEST_PCHECK(rc == -1 && errno == ENOENT);
+      rc = mount("none", notdir.c_str(), "tmpfs", kNoUser, nullptr);
+      TEST_PCHECK(rc == -1 && errno == ENOTDIR);
+      const char* const bad = reinterpret_cast<const char*>(1);
+      rc = mount(bad, missing.c_str(), "tmpfs", kNoUser, nullptr);
+      TEST_PCHECK(rc == -1 && errno == EFAULT);
+      rc = mount("none", missing.c_str(), bad, kNoUser, nullptr);
+      TEST_PCHECK(rc == -1 && errno == EFAULT);
+      rc = mount("none", missing.c_str(), "tmpfs", kNoUser, bad);
+      TEST_PCHECK(rc == -1 && errno == EFAULT);
+      _exit(kAllowed);
+    }));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+        << "restricted " << restricted << ", status " << status;
   }
 }
 

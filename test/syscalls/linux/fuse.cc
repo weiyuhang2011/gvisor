@@ -56,6 +56,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/syscalls/linux/landlock_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/epoll_util.h"
 #include "test/util/eventfd_util.h"
@@ -65,6 +66,7 @@
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/mount_util.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
@@ -1967,6 +1969,464 @@ TEST(FuseTest, RenameOntoSameFileIsNoop) {
               SyscallSucceedsWithValue(child));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << "status " << status;
+}
+
+// --- Landlock-on-FUSE regression harness and tests (source parity) ---
+
+struct SimpleFuseServerState {
+  std::atomic<bool> stop{false};
+  std::atomic<bool> reject_getattr{false};
+  std::atomic<uint64_t> getattr_requests{0};
+  std::atomic<uint64_t> file_size{0};
+};
+
+void FillFuseAttr(fuse_attr* attr, uint64_t ino, uint32_t mode, uint64_t size) {
+  memset(attr, 0, sizeof(*attr));
+  attr->ino = ino;
+  attr->size = size;
+  attr->mode = mode;
+  attr->nlink = 1;
+  attr->blksize = 4096;
+}
+
+void ServeSimpleFuse(int fd, SimpleFuseServerState* state) {
+  if (fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+    return;
+  }
+  alignas(fuse_in_header) char req_buf[65536];
+  alignas(fuse_entry_out) char
+      resp_buf[sizeof(fuse_out_header) + sizeof(fuse_entry_out)];
+  while (!state->stop.load()) {
+    ssize_t n = read(fd, req_buf, sizeof(req_buf));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      usleep(10000);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < static_cast<ssize_t>(sizeof(fuse_in_header))) {
+      return;
+    }
+    fuse_in_header* in_hdr = reinterpret_cast<fuse_in_header*>(req_buf);
+
+    fuse_out_header* out_hdr = reinterpret_cast<fuse_out_header*>(resp_buf);
+    memset(resp_buf, 0, sizeof(resp_buf));
+    out_hdr->unique = in_hdr->unique;
+    size_t payload = 0;
+
+    switch (in_hdr->opcode) {
+      case FUSE_LOOKUP: {
+        const char* name = req_buf + sizeof(fuse_in_header);
+        if (std::strcmp(name, "file") != 0) {
+          out_hdr->error = -ENOENT;
+          break;
+        }
+        fuse_entry_out* entry = reinterpret_cast<fuse_entry_out*>(out_hdr + 1);
+        entry->nodeid = 2;
+        entry->generation = 1;
+        entry->entry_valid = 0;
+        entry->attr_valid = 0;
+        FillFuseAttr(&entry->attr, 2, S_IFREG | 0666, state->file_size.load());
+        payload = sizeof(*entry);
+        break;
+      }
+      case FUSE_GETATTR: {
+        state->getattr_requests.fetch_add(1);
+        if (state->reject_getattr.load()) {
+          out_hdr->error = -EACCES;
+          break;
+        }
+        fuse_attr_out* attr = reinterpret_cast<fuse_attr_out*>(out_hdr + 1);
+        attr->attr_valid = 0;
+        if (in_hdr->nodeid == 1) {
+          FillFuseAttr(&attr->attr, 1, S_IFDIR | 0755, 0);
+        } else {
+          FillFuseAttr(&attr->attr, in_hdr->nodeid, S_IFREG | 0666,
+                       state->file_size.load());
+        }
+        payload = sizeof(*attr);
+        break;
+      }
+      case FUSE_SETATTR: {
+        fuse_setattr_in* setattr =
+            reinterpret_cast<fuse_setattr_in*>(in_hdr + 1);
+        if (setattr->valid & FATTR_SIZE) {
+          state->file_size.store(setattr->size);
+        }
+        fuse_attr_out* attr = reinterpret_cast<fuse_attr_out*>(out_hdr + 1);
+        attr->attr_valid = 0;
+        FillFuseAttr(&attr->attr, in_hdr->nodeid, S_IFREG | 0666,
+                     state->file_size.load());
+        payload = sizeof(*attr);
+        break;
+      }
+      case FUSE_OPEN:
+      case FUSE_OPENDIR: {
+        fuse_open_out* open_out = reinterpret_cast<fuse_open_out*>(out_hdr + 1);
+        open_out->fh = 1;
+        payload = sizeof(*open_out);
+        break;
+      }
+      case FUSE_ACCESS:
+        // The kernel treats an ENOSYS reply to ACCESS as "not implemented,
+        // allow"; gVisor propagates the error to the caller instead, so
+        // answer affirmatively.
+        break;
+      case FUSE_FLUSH:
+      case FUSE_RELEASE:
+      case FUSE_RELEASEDIR:
+        // Nothing to do, but these requests expect a successful reply.
+        break;
+      case FUSE_FORGET:
+      case FUSE_BATCH_FORGET:
+        // No reply.
+        continue;
+      default:
+        out_hdr->error = -ENOSYS;
+    }
+    out_hdr->len = sizeof(*out_hdr) + payload;
+    if (write(fd, resp_buf, out_hdr->len) !=
+        static_cast<ssize_t>(out_hdr->len)) {
+      return;
+    }
+  }
+}
+
+struct FuseCreateOut {
+  fuse_entry_out entry;
+  fuse_open_out open;
+};
+
+struct CreateAuditFuseServerState {
+  std::atomic<bool> stop{false};
+
+  // hardlink_names, if non-empty, contains the only names FUSE_LOOKUP
+  // resolves, all to one shared node ID, as a FUSE server reports for hard
+  // links. If empty, every name created by FUSE_CREATE resolves instead.
+  std::set<std::string> hardlink_names;
+
+  // names of the files FUSE_CREATE has created so far.
+  std::set<std::string> created_names;
+
+  // Every FUSE_CREATE and FUSE_OPEN hands out a fresh file handle.
+  uint64_t next_nodeid = 100;
+  uint64_t next_fh = 1000;
+
+  // The server thread is the only writer and is joined before the reads.
+  std::set<uint64_t> handed_out_fhs;
+  std::set<uint64_t> released_fhs;
+  bool duplicate_release = false;
+};
+
+void ServeCreateAuditFuse(int fd, CreateAuditFuseServerState* state) {
+  if (fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+    return;
+  }
+  alignas(fuse_in_header) char req_buf[65536];
+  alignas(FuseCreateOut) char
+      resp_buf[sizeof(fuse_out_header) + sizeof(FuseCreateOut)];
+  while (!state->stop.load()) {
+    ssize_t n = read(fd, req_buf, sizeof(req_buf));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      usleep(10000);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < static_cast<ssize_t>(sizeof(fuse_in_header))) {
+      return;
+    }
+    fuse_in_header* in_hdr = reinterpret_cast<fuse_in_header*>(req_buf);
+
+    fuse_out_header* out_hdr = reinterpret_cast<fuse_out_header*>(resp_buf);
+    memset(resp_buf, 0, sizeof(resp_buf));
+    out_hdr->unique = in_hdr->unique;
+    size_t payload = 0;
+
+    switch (in_hdr->opcode) {
+      case FUSE_LOOKUP: {
+        const char* name = req_buf + sizeof(fuse_in_header);
+        if (!state->hardlink_names.empty()) {
+          if (state->hardlink_names.find(name) == state->hardlink_names.end()) {
+            out_hdr->error = -ENOENT;
+            break;
+          }
+        } else if (state->created_names.find(name) ==
+                   state->created_names.end()) {
+          out_hdr->error = -ENOENT;
+          break;
+        }
+        // All hard-linked names share node ID 2, as a FUSE server reports
+        // for links to the same file.
+        fuse_entry_out* entry = reinterpret_cast<fuse_entry_out*>(out_hdr + 1);
+        entry->nodeid = 2;
+        entry->generation = 1;
+        entry->entry_valid = 0;
+        entry->attr_valid = 0;
+        FillFuseAttr(&entry->attr, 2, S_IFREG | 0666, 0);
+        payload = sizeof(*entry);
+        break;
+      }
+      case FUSE_CREATE: {
+        // Hand out a fresh node ID and file handle, so every handle is
+        // uniquely attributable.
+        const uint64_t nodeid = state->next_nodeid++;
+        const uint64_t fh = state->next_fh++;
+        state->handed_out_fhs.insert(fh);
+        state->created_names.insert(req_buf + sizeof(fuse_in_header) +
+                                    sizeof(fuse_create_in));
+        FuseCreateOut* create = reinterpret_cast<FuseCreateOut*>(out_hdr + 1);
+        create->entry.nodeid = nodeid;
+        create->entry.generation = 1;
+        create->entry.entry_valid = 0;
+        create->entry.attr_valid = 0;
+        FillFuseAttr(&create->entry.attr, nodeid, S_IFREG | 0666, 0);
+        create->open.fh = fh;
+        payload = sizeof(*create);
+        break;
+      }
+      case FUSE_OPEN: {
+        const uint64_t fh = state->next_fh++;
+        state->handed_out_fhs.insert(fh);
+        fuse_open_out* open_out = reinterpret_cast<fuse_open_out*>(out_hdr + 1);
+        open_out->fh = fh;
+        payload = sizeof(*open_out);
+        break;
+      }
+      case FUSE_SETATTR:
+        // Reject truncation, so an open with O_TRUNC of a just-created file
+        // fails after the FUSE_CREATE file handle was cached.
+        out_hdr->error = -EPERM;
+        break;
+      case FUSE_GETATTR: {
+        fuse_attr_out* attr = reinterpret_cast<fuse_attr_out*>(out_hdr + 1);
+        attr->attr_valid = 0;
+        if (in_hdr->nodeid == 1) {
+          FillFuseAttr(&attr->attr, 1, S_IFDIR | 0755, 0);
+        } else {
+          FillFuseAttr(&attr->attr, in_hdr->nodeid, S_IFREG | 0666, 0);
+        }
+        payload = sizeof(*attr);
+        break;
+      }
+      case FUSE_RELEASE: {
+        const fuse_release_in* release =
+            reinterpret_cast<fuse_release_in*>(in_hdr + 1);
+        if (!state->released_fhs.insert(release->fh).second) {
+          // Releasing one handle twice is the signature of the create
+          // cleanup racing an open that consumed the handle.
+          state->duplicate_release = true;
+        }
+        break;
+      }
+      case FUSE_ACCESS:
+        // The kernel treats an ENOSYS reply to ACCESS as "not implemented,
+        // allow"; gVisor propagates the error to the caller instead, so
+        // answer affirmatively.
+        break;
+      case FUSE_STATFS: {
+        // overlayfs stats a lower filesystem while mounting, so answer with
+        // a minimal filesystem.
+        fuse_statfs_out* statfs =
+            reinterpret_cast<fuse_statfs_out*>(out_hdr + 1);
+        statfs->st.bsize = 4096;
+        statfs->st.frsize = 4096;
+        statfs->st.blocks = 1000;
+        statfs->st.bfree = 1000;
+        statfs->st.bavail = 1000;
+        statfs->st.files = 1000;
+        statfs->st.ffree = 1000;
+        statfs->st.namelen = 255;
+        payload = sizeof(*statfs);
+        break;
+      }
+      case FUSE_FLUSH:
+      case FUSE_RELEASEDIR:
+        break;
+      case FUSE_FORGET:
+      case FUSE_BATCH_FORGET:
+        // No reply.
+        continue;
+      default:
+        out_hdr->error = -ENOSYS;
+    }
+    out_hdr->len = sizeof(*out_hdr) + payload;
+    if (write(fd, resp_buf, out_hdr->len) !=
+        static_cast<ssize_t>(out_hdr->len)) {
+      return;
+    }
+  }
+}
+
+TEST(FuseTest, LandlockRuleDoesNotRefreshAttributes) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
+  const DisableSave ds;
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mount_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+  auto mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, 0 /* umountflags */));
+  FuseInit(fd.get());
+
+  SimpleFuseServerState state;
+  ScopedThread server([&] { ServeSimpleFuse(fd.get(), &state); });
+  auto stop_server = Cleanup([&] {
+    state.stop.store(true);
+    server.Join();
+  });
+
+  landlock_ruleset_attr ruleset_attr = {};
+  ruleset_attr.handled_access_fs = kFsAccessV1;
+  int ruleset_fd =
+      landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr), 0);
+  ASSERT_THAT(ruleset_fd, SyscallSucceeds());
+  const FileDescriptor ruleset(ruleset_fd);
+
+  for (bool is_dir : {false, true}) {
+    const std::string path =
+        is_dir ? mount_point.path() : JoinPath(mount_point.path(), "file");
+    for (int flags : {O_PATH, O_RDONLY, O_RDWR}) {
+      if (is_dir && flags == O_RDWR) continue;
+      SCOPED_TRACE(absl::StrFormat("directory=%d flags=%#x", is_dir, flags));
+      state.reject_getattr.store(false);
+      const FileDescriptor parent = ASSERT_NO_ERRNO_AND_VALUE(
+          Open(path, flags | (is_dir ? O_DIRECTORY : 0)));
+      state.reject_getattr.store(true);
+      struct stat st;
+      EXPECT_THAT(fstat(parent.get(), &st), SyscallFailsWithErrno(EACCES));
+      const uint64_t getattr_requests = state.getattr_requests.load();
+
+      landlock_path_beneath_attr rule = {};
+      rule.parent_fd = parent.get();
+      rule.allowed_access =
+          is_dir ? LANDLOCK_ACCESS_FS_READ_DIR : LANDLOCK_ACCESS_FS_READ_FILE;
+      EXPECT_THAT(landlock_add_rule(ruleset.get(), LANDLOCK_RULE_PATH_BENEATH,
+                                    &rule, 0),
+                  SyscallSucceeds());
+      if (!is_dir) {
+        rule.allowed_access = LANDLOCK_ACCESS_FS_READ_DIR;
+        EXPECT_THAT(landlock_add_rule(ruleset.get(), LANDLOCK_RULE_PATH_BENEATH,
+                                      &rule, 0),
+                    SyscallFailsWithErrno(EINVAL));
+      }
+      EXPECT_EQ(state.getattr_requests.load(), getattr_requests);
+    }
+  }
+}
+
+TEST(FuseTest, LandlockPivotRootDoesNotRefreshAttributes) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
+  const DisableSave ds;
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mount_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+  auto mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, 0 /* umountflags */));
+  FuseInit(fd.get());
+
+  SimpleFuseServerState state;
+  ScopedThread server([&] { ServeSimpleFuse(fd.get(), &state); });
+  auto stop_server = Cleanup([&] {
+    state.stop.store(true);
+    server.Join();
+  });
+
+  state.reject_getattr.store(true);
+  const uint64_t getattr_requests = state.getattr_requests.load();
+  const std::string root = mount_point.path();
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(chdir(root.c_str()) == 0);
+    ApplyFsPolicy(kFsAccessV1, root, kFsAccessV1);
+    _exit(ClassifyErrno(PivotRoot(".", ".")));
+  }));
+  ASSERT_TRUE(WIFEXITED(status)) << "exit status " << status;
+  EXPECT_EQ(WEXITSTATUS(status), kErrPerm);
+  EXPECT_EQ(state.getattr_requests.load(), getattr_requests);
+}
+
+TEST(FuseTest, LandlockRuleReachesFUSEHardLinkThroughOverlay) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  auto fuse_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto fuse_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+  auto fuse_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", fuse_point.path(), "fuse", MS_NODEV | MS_NOSUID, fuse_opts,
+            0 /* umountflags */));
+  FuseInit(fd.get());
+
+  CreateAuditFuseServerState state;
+  // Two names for one FUSE file: LOOKUP of either returns the same node ID,
+  // as a FUSE server does for hard links.
+  state.hardlink_names.insert("a");
+  state.hardlink_names.insert("b");
+  ScopedThread server([&] { ServeCreateAuditFuse(fd.get(), &state); });
+  auto stop_server = Cleanup([&] {
+    state.stop.store(true);
+    server.Join();
+  });
+
+  // Stack an overlay over the FUSE filesystem, with a tmpfs upper layer.
+  // The overlay's upperdir and workdir must be on one filesystem that
+  // supports what overlayfs needs of an upper layer, so use a tmpfs mount.
+  const TempPath overlay_root =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto upper_fs_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("tmpfs", overlay_root.path(), "tmpfs", 0, "", 0 /* umountflags */));
+  const std::string upper = JoinPath(overlay_root.path(), "upper");
+  const std::string work = JoinPath(overlay_root.path(), "work");
+  ASSERT_THAT(mkdir(upper.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(work.c_str(), 0700), SyscallSucceeds());
+  const TempPath merged =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(overlay_root.path()));
+  auto overlay_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("overlay", merged.path(), "overlay", 0,
+            absl::StrFormat("lowerdir=%s,upperdir=%s,workdir=%s",
+                            fuse_point.path(), upper, work),
+            0 /* umountflags */));
+
+  const std::string a = JoinPath(merged.path(), "a");
+  const std::string b = JoinPath(merged.path(), "b");
+  const std::string missing = JoinPath(merged.path(), "missing");
+  const std::string fuse_a = JoinPath(fuse_point.path(), "a");
+
+  // The FUSE server thread cannot cross a checkpoint, and InForkedProcess()
+  // calls MaybeSave() in the parent; the fork inherits the disabled state.
+  DisableSave no_save;
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    // Grant READ_FILE on the file named "a"...
+    const int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE);
+    AddPathRule(ruleset, a, LANDLOCK_ACCESS_FS_READ_FILE);
+    EnforceOrDie(ruleset);
+
+    // ... and read it through its hard link "b".
+    if (ClassifyErrno(open(b.c_str(), O_RDONLY)) != kErrOk) {
+      _exit(kErrUnexpected);
+    }
+    // The domain is enforced: the overlay file and the FUSE file beneath it
+    // are distinct files, so reading the latter directly is denied.
+    if (ClassifyErrno(open(fuse_a.c_str(), O_RDONLY)) != kErrAcces) {
+      _exit(kErrUnexpected);
+    }
+    // A missing file reports ENOENT, which the path resolution reaches
+    // before the Landlock check.
+    _exit(ClassifyErrno(open(missing.c_str(), O_RDONLY)));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrNoent)
+      << "exit status " << status;
 }
 
 }  // namespace

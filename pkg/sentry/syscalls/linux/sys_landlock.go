@@ -76,17 +76,23 @@ func LandlockCreateRuleset(t *kernel.Task, sysno uintptr, args arch.SyscallArgum
 	// They are checked before handled_access_fs is read, so a caller that
 	// sets one gets E2BIG and never ENOMSG.
 	if size > landlockRulesetAttrMinSize {
+		// check_zeroed_user() stops at the first nonzero byte, so E2BIG wins
+		// over a fault later in the tail. Read byte-by-byte: a larger block
+		// could fault on a later page before seeing that byte.
 		tailAddr, ok := addr.AddLength(landlockRulesetAttrMinSize)
 		if !ok {
 			return 0, nil, linuxerr.EFAULT
 		}
-		tail := make([]byte, size-landlockRulesetAttrMinSize)
-		if _, err := t.CopyInBytes(tailAddr, tail); err != nil {
-			return 0, nil, err
-		}
-		for _, b := range tail {
-			if b != 0 {
+		var b [1]byte
+		for tailSize := size - landlockRulesetAttrMinSize; tailSize != 0; tailSize-- {
+			if _, err := t.CopyInBytes(tailAddr, b[:]); err != nil {
+				return 0, nil, linuxerr.EFAULT
+			}
+			if b[0] != 0 {
 				return 0, nil, linuxerr.E2BIG
+			}
+			if tailAddr, ok = tailAddr.AddLength(1); !ok {
+				return 0, nil, linuxerr.EFAULT
 			}
 		}
 	}
@@ -160,19 +166,29 @@ func LandlockAddRule(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 		return 0, nil, linuxerr.EBADF
 	}
 	defer parent.DecRef(t)
+	vd := parent.LandlockVirtualDentry()
 	// Ruleset files are on an internal mount, so this also refuses a ruleset
 	// FD as parent_fd.
-	if !parent.Mount().LandlockNameable() {
+	if !vd.Mount().LandlockNameable() {
 		return 0, nil, linuxerr.EBADFD
 	}
-	stat, err := parent.Stat(t, vfs.StatOptions{Mask: linux.STATX_TYPE})
-	if err != nil {
-		return 0, nil, err
+	// Like Linux's d_is_dir(), use the file's local type. A stat may refresh
+	// attributes (e.g. FUSE_GETATTR) and fail even for a valid parent fd, so
+	// prefer a DentryFileTypeProvider when the filesystem offers one.
+	var isDir bool
+	if provider, ok := vd.Dentry().Impl().(vfs.DentryFileTypeProvider); ok {
+		isDir = provider.FileType().IsDir()
+	} else {
+		stat, err := parent.Stat(t, vfs.StatOptions{Mask: linux.STATX_TYPE})
+		if err != nil {
+			return 0, nil, err
+		}
+		isDir = stat.Mode&linux.S_IFMT == linux.S_IFDIR
 	}
-	if stat.Mode&linux.S_IFMT != linux.S_IFDIR && attr.AllowedAccess&^vfs.LandlockFileAccessFS != 0 {
+	if !isDir && attr.AllowedAccess&^vfs.LandlockFileAccessFS != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
-	obj, err := parent.Mount().Filesystem().LandlockObject(parent.Dentry())
+	obj, err := vd.Mount().Filesystem().LandlockObject(vd.Dentry())
 	if err != nil {
 		return 0, nil, err
 	}

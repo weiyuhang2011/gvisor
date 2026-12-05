@@ -1059,6 +1059,14 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 		return &fd.vfsfd, nil
 	}
 
+	var landlockVD vfs.VirtualDentry
+	if ftype != linux.S_IFREG {
+		landlockVD, _ = ctx.Value(ctxLandlockVD).(vfs.VirtualDentry)
+		if !landlockVD.Ok() {
+			landlockVD = vfs.MakeVirtualDentry(mnt, &d.vfsd)
+			ctx = context.WithValue(ctx, ctxLandlockVD, landlockVD)
+		}
+	}
 	layerVD, isUpper := d.topLayerInfo()
 	if ftype == linux.S_IFREG {
 		if err := d.fs.checkLayerOpen(ctx, layerVD, opts); err != nil {
@@ -1073,6 +1081,9 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 		return nil, err
 	}
 	if ftype != linux.S_IFREG {
+		// The returned FD is opened at the layer file, but it names the
+		// overlay file, as in Linux.
+		layerFD.SetLandlockVD(landlockVD)
 		return layerFD, nil
 	}
 	layerFlags := layerFD.StatusFlags()
@@ -1160,9 +1171,15 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 	// cleanup (the file was created successfully even if we can no longer open
 	// it for some reason).
 	parent.dirents = nil
-	// Like any layer open, the open of the new upper file needs the rights
-	// that fs's creator's domain grants. A denied open leaves the new file in
-	// place, so watchers are still told about it.
+	// The open of the new file needs the rights that the caller's domain
+	// grants, and, like any layer open, the open of the new upper file needs
+	// the rights that fs's creator's domain grants. A denied open leaves the
+	// new file in place, so watchers are still told about it.
+	if err := rp.CheckLandlockCreatedOpen(); err != nil {
+		upperFD.DecRef(ctx)
+		parent.watches.Notify(withDropList(ctx, ds), childName, linux.IN_CREATE, 0 /* cookie */, vfs.PathEvent, false /* unlinked */)
+		return nil, err
+	}
 	if err := fs.checkLayerOpen(ctx, upperFD.VirtualDentry(), opts); err != nil {
 		upperFD.DecRef(ctx)
 		parent.watches.Notify(withDropList(ctx, ds), childName, linux.IN_CREATE, 0 /* cookie */, vfs.PathEvent, false /* unlinked */)
@@ -2517,14 +2534,15 @@ func (fs *filesystem) LandlockDetachDeletedOnSave() bool {
 
 // LandlockFileDeletedOnSave implements
 // vfs.LandlockDetachingFilesystemImpl.LandlockFileDeletedOnSave. An overlay
-// file counts as deleted if it was deleted on the overlay, or if any of its
-// layer files counts as deleted on its layer's filesystem, such as a lower
-// layer file deleted directly on its gofer filesystem: the overlay file keeps
-// its layer files alive, so the checkpoint would fail on them.
+// file counts as deleted if any of its layer files counts as deleted on its
+// layer's filesystem, such as a lower layer file deleted directly on its
+// gofer filesystem: the overlay file keeps its layer files alive, so the
+// checkpoint would fail on them. An overlay saves the dentry of a file deleted
+// on the overlay like any other dentry, so such a file does not count as
+// deleted by itself. For example, a rule added through /a/f of a file on a
+// tmpfs upper layer keeps naming the file through its hard link /a/g after
+// /a/f is unlinked.
 func (fs *filesystem) LandlockFileDeletedOnSave(vd *vfs.Dentry) bool {
-	if vd.IsDead() {
-		return true
-	}
 	d := vd.Impl().(*dentry)
 	d.copyMu.RLock()
 	upperVD := d.upperVD

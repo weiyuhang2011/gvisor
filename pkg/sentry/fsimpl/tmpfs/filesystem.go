@@ -449,6 +449,12 @@ afterTrailingSymlink:
 		}
 		child := fs.newDentry(childInode)
 		parentDir.insertChildLocked(child, name)
+		if err := rp.CheckLandlockCreatedOpen(); err != nil {
+			unlock()
+			parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.PathEvent, false /* unlinked */)
+			parentDir.inode.touchCMtime()
+			return nil, err
+		}
 		child.IncRef()
 		defer child.DecRef(ctx)
 		unlock()

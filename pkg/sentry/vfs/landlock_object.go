@@ -71,7 +71,8 @@ type LandlockObject struct {
 	// att ties the object to its file. att is nil once the object has been
 	// released or detached from its file, so a checkpoint never refers to the
 	// file or filesystem of such an object. att is set when the object is
-	// created, and cleared with its filesystem's landlockMu locked.
+	// created, and replaced or cleared with its filesystem's landlockMu
+	// locked.
 	att atomic.Pointer[landlockAttachment] `state:".(*landlockAttachment)"`
 }
 
@@ -227,13 +228,19 @@ func (fs *Filesystem) detachLandlockObjects(ctx context.Context) {
 // one through which the first rule named the file), and drops its dentry
 // reference. Like an object detached by detachLandlockObjects, a detached
 // object stays in the rulesets and domains that refer to it, and matches
-// nothing. For example, after /a/f is unlinked, a rule added through /a/f, or
-// through another hard link of the file once /a/f named it, no longer matches
-// any file.
+// nothing. For example, after /a/f is unlinked, a rule added through /a/f no
+// longer matches any file.
 //
-// deleted is called without fs.landlockMu locked, since filesystems lock
-// landlockMu after their own locks.
-func (fs *Filesystem) detachDeletedLandlockObjects(ctx context.Context, deleted func(d *Dentry) bool) {
+// If relink is not nil and returns a dentry for the deleted dentry of an
+// object, the object is attached to that dentry instead, and keeps naming the
+// file. For example, after /a/f is unlinked, a rule added through /a/f keeps
+// matching the file through its hard link /b/f. relink returns the dentry with
+// a reference taken. If relink returns an error, detachDeletedLandlockObjects
+// changes no object and returns the error.
+//
+// deleted and relink are called without fs.landlockMu locked, since
+// filesystems lock landlockMu after their own locks.
+func (fs *Filesystem) detachDeletedLandlockObjects(ctx context.Context, deleted func(d *Dentry) bool, relink func(d *Dentry) (*Dentry, error)) error {
 	// Take a reference on each object's dentry, so that the dentry stays
 	// valid while deleted runs, even if the object is released meanwhile.
 	fs.landlockMu.Lock()
@@ -247,28 +254,67 @@ func (fs *Filesystem) detachDeletedLandlockObjects(ctx context.Context, deleted 
 	fs.landlockMu.Unlock()
 
 	toDetach := make(map[*Dentry]struct{})
-	for _, d := range attached {
-		if deleted(d) {
-			toDetach[d] = struct{}{}
+	toRelink := make(map[*Dentry]*Dentry)
+	defer func() {
+		for _, r := range toRelink {
+			r.DecRef(ctx)
 		}
+		for _, d := range attached {
+			d.DecRef(ctx)
+		}
+	}()
+	for _, d := range attached {
+		if _, ok := toDetach[d]; ok {
+			continue
+		}
+		if _, ok := toRelink[d]; ok {
+			continue
+		}
+		if !deleted(d) {
+			continue
+		}
+		if relink != nil {
+			r, err := relink(d)
+			if err != nil {
+				return err
+			}
+			if r != nil {
+				toRelink[d] = r
+				continue
+			}
+		}
+		toDetach[d] = struct{}{}
 	}
 
 	var dentries []*Dentry
-	if len(toDetach) != 0 {
+	if len(toDetach) != 0 || len(toRelink) != 0 {
 		fs.landlockMu.Lock()
-		dentries = fs.detachLandlockObjectsLocked(func(att *landlockAttachment) bool {
+		for obj := range fs.landlockObjects {
+			att := obj.att.Load()
+			if att == nil {
+				continue
+			}
+			if r, ok := toRelink[att.dentry]; ok {
+				r.IncRef()
+				obj.att.Store(&landlockAttachment{
+					fs:     fs,
+					dentry: r,
+					slots:  att.slots,
+				})
+				dentries = append(dentries, att.dentry)
+			}
+		}
+		dentries = append(dentries, fs.detachLandlockObjectsLocked(func(att *landlockAttachment) bool {
 			_, ok := toDetach[att.dentry]
 			return ok
-		})
+		})...)
 		fs.landlockMu.Unlock()
 	}
 
 	for _, d := range dentries {
 		d.DecRef(ctx)
 	}
-	for _, d := range attached {
-		d.DecRef(ctx)
-	}
+	return nil
 }
 
 // detachLandlockObjectsLocked detaches each LandlockObject belonging to fs
@@ -365,10 +411,10 @@ func (s *LandlockFileSlot) removeLocked(obj *LandlockObject) {
 
 // LandlockKeyMap maps keys to the LandlockObjects of files on a filesystem.
 // Filesystems use it when a file's identity is not tied to the state they
-// keep for the file. For example, FUSE keys a file by the server's node ID and
-// generation, so that its identity outlives the inode; overlay keys a file by
-// the layer file that its identity follows. A key may be of any comparable
-// type, and keys of different types never match. Lookups take no locks.
+// keep for the file. For example, FUSE keys a file by the server's node ID,
+// generation, and file type, so that its identity outlives the inode; overlay
+// keys a file by the layer file that its identity follows. A key may be of any
+// comparable type, and keys of different types never match. Lookups take no locks.
 // Storing and removing an object costs time independent of the number of
 // objects in the map.
 //

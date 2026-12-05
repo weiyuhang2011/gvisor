@@ -503,9 +503,10 @@ func (vfs *VirtualFilesystem) ConnectMountAt(ctx context.Context, creds *auth.Cr
 // MoveMountAt connects source's mount at the path represented by target, possibly first disconnecting source's mnt.
 // The target's mountpoint may or may not be connected.
 // The path lookups for source and target checks traversal permissions against creds.
-// MoveMountAt looks up target before source, as Linux does, so that an error
-// from target's lookup comes first. If creds has a Landlock domain,
-// MoveMountAt returns EPERM once both paths resolve.
+// MoveMountAt looks up target before source, as Linux does (mount(MS_MOVE)
+// always, and move_mount(2) since Linux 6.15), so that a missing target's error
+// comes before a bad source's. If creds has a Landlock domain, MoveMountAt
+// returns EPERM once both paths resolve.
 //
 // Roughly analogous to Linux fs/namespace.c:do_move_mount().
 func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Credentials, taskMountNs *MountNamespace, source *PathOperation, target *PathOperation) error {

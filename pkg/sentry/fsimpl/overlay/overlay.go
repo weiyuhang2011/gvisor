@@ -1255,8 +1255,16 @@ func (fs *filesystem) landlockSlot(layer vfs.VirtualDentry, byName bool) *vfs.La
 		return nil
 	}
 	var key any = layer.Dentry()
-	if !byName && layerIdentifiesFilesByInode(layer) {
-		key = layerSlot
+	if !byName {
+		// A FUSE layer file instantiates a new dentry and inode per lookup, so
+		// its hard links share no slot pointer; key by its filesystem-wide
+		// identity instead. layerSlot (the layer file's own slot) is shared by
+		// a file's dentries only on filesystems that identify files by inode.
+		if kp, ok := layer.Dentry().Impl().(vfs.LandlockLayerKeyProvider); ok && kp.LandlockLayerKey() != nil {
+			key = kp.LandlockLayerKey()
+		} else if layerIdentifiesFilesByInode(layer) {
+			key = layerSlot
+		}
 	}
 	slot := fs.landlock.Slot(key)
 	return &slot
@@ -1343,6 +1351,12 @@ const (
 	// OnZeroWatches appends dentries to the list instead of locking
 	// fs.renameMu itself; the caller drops them once it unlocks.
 	CtxDropList contextID = iota
+
+	// ctxLandlockVD is a Context.Value key for the vfs.VirtualDentry of the
+	// outermost overlay file while nested overlays open a special file. The
+	// outermost open holds references on it until the returned FD takes its
+	// own.
+	ctxLandlockVD
 )
 
 // withDropList returns ctx with CtxDropList set to ds.

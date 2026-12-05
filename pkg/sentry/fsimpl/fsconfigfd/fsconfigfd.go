@@ -359,8 +359,10 @@ func (fd *Fd) DoCmdReconfigure(ctx context.Context, vfsObj *vfs.VirtualFilesyste
 		return linuxerr.EPERM
 	}
 	// The caller's Landlock domain decides, not the domain of the context's
-	// creator.
+	// creator. Like Linux's reconfigure_super(), a denied remount fails the
+	// context, so later RECONFIGURE / SET_FLAG return EBUSY.
 	if err := vfs.LandlockDomainOf(auth.CredentialsFromContext(ctx)).CheckMountChange(); err != nil {
+		fd.context = &failedContext{}
 		return err
 	}
 

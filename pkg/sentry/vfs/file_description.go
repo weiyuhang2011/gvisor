@@ -80,6 +80,13 @@ type FileDescription struct {
 	// A reference is held on vd. vd is immutable.
 	vd VirtualDentry
 
+	// landlockVD, if Ok(), is the location that names the file instead of vd
+	// for landlock_add_rule(2) and /proc/[pid]/fd. For example, overlay
+	// returns the FD of a layer file for an overlay special file, and the
+	// location of that FD is the overlay file. A reference is held on
+	// landlockVD. landlockVD is immutable after SetLandlockVD.
+	landlockVD VirtualDentry
+
 	// opts contains options passed to FileDescription.Init(). opts is
 	// immutable.
 	opts FileDescriptionOptions
@@ -197,6 +204,30 @@ func (fd *FileDescription) Init(impl FileDescriptionImpl, flags uint32, creds *a
 	return nil
 }
 
+// SetLandlockVD sets the location that names fd's file instead of the location
+// at which fd was opened; see LandlockVirtualDentry. Only the first call has
+// an effect, so that a nested overlay can record the outermost location before
+// it opens the layer file.
+//
+// Preconditions: fd is not yet visible to other goroutines.
+func (fd *FileDescription) SetLandlockVD(vd VirtualDentry) {
+	if fd.landlockVD.Ok() {
+		return
+	}
+	vd.IncRef()
+	fd.landlockVD = vd
+}
+
+// LandlockVirtualDentry returns the location that names fd's file: the
+// location set by SetLandlockVD, or else the location at which fd was opened.
+// It does not take a reference on the returned VirtualDentry.
+func (fd *FileDescription) LandlockVirtualDentry() VirtualDentry {
+	if fd.landlockVD.Ok() {
+		return fd.landlockVD
+	}
+	return fd.vd
+}
+
 // NumFiles returns the number of live file descriptions, as reported in the
 // first field of /proc/sys/fs/file-nr.
 func (vfs *VirtualFilesystem) NumFiles() int64 {
@@ -263,6 +294,9 @@ func (fd *FileDescription) DecRef(ctx context.Context) {
 			fd.vd.mount.EndWrite()
 		}
 		fd.vd.mount.vfs.numFiles.Add(-1)
+		if fd.landlockVD.Ok() {
+			fd.landlockVD.DecRef(ctx)
+		}
 		fd.vd.DecRef(ctx)
 	})
 }

@@ -103,6 +103,7 @@ const (
 	rpflagsNoXDev                              // same as RESOLVE_NO_XDEV
 	rpflagsLandlockChecked                     // see ResolvingPath.CheckLandlock
 	rpflagsLandlockFDAccessChecked             // see ResolvingPath.setLandlockDeniedFDAccess
+	rpflagsLandlockOpenDenied                  // see ResolvingPath.CheckLandlockCreatedOpen
 )
 
 func init() {

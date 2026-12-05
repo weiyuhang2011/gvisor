@@ -459,6 +459,7 @@ enum ErrnoResult {
   kErrExist = 118,
   kErrUnexpected = 119,
   kErrExdev = 120,
+  kErrFault = 121,
 };
 
 inline int ClassifyErrno(int rc) {
@@ -486,6 +487,8 @@ inline int ClassifyErrno(int rc) {
       return kErrExist;
     case EXDEV:
       return kErrExdev;
+    case EFAULT:
+      return kErrFault;
     default:
       return kErrUnexpected;
   }

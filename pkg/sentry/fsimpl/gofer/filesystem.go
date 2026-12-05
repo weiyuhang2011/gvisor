@@ -1381,7 +1381,8 @@ retry:
 // opens it. If d has a cached child with that name, or if the file exists on
 // the remote filesystem, it returns EEXIST and creates nothing. If the Landlock
 // domain of rp's credentials denies creating the file, it returns true and the
-// denial, and creates nothing.
+// denial, and creates nothing. If the domain denies only opening the created
+// file, it returns false and the denial, and the file stays in place.
 //
 // Preconditions:
 //   - d.inode.fs.renameMu must be locked.
@@ -1459,6 +1460,14 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 		d.clearDirentsLocked()
 	}
 	d.childrenMu.Unlock()
+
+	if err := rp.CheckLandlockCreatedOpen(); err != nil {
+		if !useRegularFileFD {
+			h.close(ctx)
+		}
+		d.inode.watches.Notify(withCheckCachingList(ctx, ds), name, linux.IN_CREATE, 0, vfs.PathEvent, false /* unlinked */)
+		return nil, false, err
+	}
 
 	// Finally, construct a file description representing the created file.
 	var childVFSFD *vfs.FileDescription
@@ -2080,6 +2089,114 @@ func (*filesystem) LandlockDetachDeletedOnSave() bool {
 // vfs.LandlockDetachingFilesystemImpl.LandlockFileDeletedOnSave.
 func (*filesystem) LandlockFileDeletedOnSave(d *vfs.Dentry) bool {
 	return d.IsDead()
+}
+
+// LandlockRelinkOnSave implements
+// vfs.LandlockRelinkingFilesystemImpl.LandlockRelinkOnSave. It returns another
+// dentry of vd's inode whose whole path from the root is live, since only such
+// a dentry can be reopened on restore. It looks for one among the cached
+// dentries and, if the host file still has a link, among the entries of vd's
+// parent directory. If it finds none while the host file still has a link,
+// it returns an error.
+func (fs *filesystem) LandlockRelinkOnSave(ctx context.Context, vd *vfs.Dentry) (*vfs.Dentry, error) {
+	d := vd.Impl().(*dentry)
+	if c := fs.cachedLinkOnSave(d); c != nil {
+		return &c.vfsd, nil
+	}
+	// Check the link count before reading the parent directory, which may
+	// be unreadable or large, so that a file with no link left needs neither.
+	unlinked, err := d.inode.unlinkedOnHost(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cannot save the Landlock rules on %q: %w", genericDebugPathname(fs, d), err)
+	}
+	if unlinked {
+		return nil, nil
+	}
+	c, err := fs.parentLinkOnSave(ctx, d)
+	if err != nil {
+		return nil, fmt.Errorf("cannot save the Landlock rules on %q: %w", genericDebugPathname(fs, d), err)
+	}
+	if c == nil {
+		return nil, fmt.Errorf("cannot save the Landlock rules on %q: the file has a hard link that the sandbox has not looked up", genericDebugPathname(fs, d))
+	}
+	return c, nil
+}
+
+// cachedLinkOnSave returns, with a reference taken, another cached dentry of
+// d's inode whose path is live, or nil.
+func (fs *filesystem) cachedLinkOnSave(d *dentry) *dentry {
+	// Locking renameMu for writing also allows taking a reference on a
+	// cached dentry with no references.
+	fs.renameMu.Lock()
+	defer fs.renameMu.Unlock()
+	fs.syncMu.Lock()
+	defer fs.syncMu.Unlock()
+	for elem := fs.syncableDentries.Front(); elem != nil; elem = elem.Next() {
+		if c := elem.d; c != d && c.inode == d.inode && fs.isReachableLocked(c) {
+			c.IncRef()
+			return c
+		}
+	}
+	return nil
+}
+
+// parentLinkOnSave looks up the entries of the parent directory of d that
+// name d's inode, and returns, with a reference taken, the dentry of the first
+// one whose path is live, or nil.
+func (fs *filesystem) parentLinkOnSave(ctx context.Context, d *dentry) (*vfs.Dentry, error) {
+	fs.renameMu.RLock()
+	parent := d.parent.Load()
+	if parent == nil || parent.inode.isSynthetic() || !fs.isReachableLocked(parent) {
+		fs.renameMu.RUnlock()
+		return nil, nil
+	}
+	parent.IncRef()
+	fs.renameMu.RUnlock()
+	defer parent.DecRef(ctx)
+
+	if err := parent.ensureSharedHandle(ctx, true /* read */, false /* write */, false /* trunc */); err != nil {
+		return nil, err
+	}
+	dirents, err := parent.getDirents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, dirent := range dirents {
+		if dirent.Ino != uint64(d.inode.ino) || dirent.Name == "." || dirent.Name == ".." {
+			continue
+		}
+		var ds *[]*dentry
+		fs.renameMu.RLock()
+		parent.opMu.Lock()
+		c, err := fs.getChildLocked(ctx, parent, dirent.Name, &ds)
+		found := err == nil && c != d && c.inode == d.inode && fs.isReachableLocked(c)
+		if found {
+			c.IncRef()
+		}
+		parent.opMu.Unlock()
+		fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
+		if found {
+			return &c.vfsd, nil
+		}
+	}
+	return nil, nil
+}
+
+// isReachableLocked returns true if neither d nor any of its ancestors is
+// deleted.
+//
+// Preconditions: fs.renameMu must be locked.
+func (fs *filesystem) isReachableLocked(d *dentry) bool {
+	for d != nil {
+		if d.vfsd.IsDead() || d.isDeleted() {
+			return false
+		}
+		if d == fs.root {
+			return true
+		}
+		d = d.parent.Load()
+	}
+	return false
 }
 
 // LandlockStackDepth implements

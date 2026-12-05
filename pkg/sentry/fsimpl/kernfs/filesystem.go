@@ -386,6 +386,23 @@ func checkDeletePermissionsLocked(ctx context.Context, creds *auth.Credentials, 
 	)
 }
 
+// createHandleReleaser is an optional interface for Inodes whose
+// Inode.NewFile keeps an open handle for the next Inode.Open. For example,
+// FUSE keeps the file handle that FUSE_CREATE returns.
+type createHandleReleaser interface {
+	// ReleaseCreateHandle releases the kept handle if Inode.Open has not
+	// taken it. flags are the flags of the open that created the file.
+	ReleaseCreateHandle(ctx context.Context, flags uint32)
+}
+
+// releaseCreateHandle releases the handle that i kept when it was created, if
+// the open of the new file failed before Inode.Open took the handle.
+func releaseCreateHandle(ctx context.Context, i Inode, flags uint32) {
+	if r, ok := i.(createHandleReleaser); ok {
+		r.ReleaseCreateHandle(ctx, flags)
+	}
+}
+
 // sameFileInode is an optional interface for Inodes of filesystems that can
 // instantiate several Inodes for one file. For example, FUSE instantiates an
 // Inode for each name of a file with hard links.
@@ -871,16 +888,26 @@ afterTrailingSymlink:
 		// Open may block so we need to unlock fs.mu. IncRef child to prevent
 		// its destruction while fs.mu is unlocked.
 		child.IncRef()
+		if err := rp.CheckLandlockCreatedOpen(); err != nil {
+			unlock()
+			releaseCreateHandle(ctx, childI, opts.Flags)
+			mnt.EndWrite()
+			child.DecRef(ctx)
+			parent.inode.Watches().Notify(ctx, pc, linux.IN_CREATE, 0, vfs.PathEvent, false /* unlinked */)
+			return nil, err
+		}
 		unlock()
 		// The file was just created empty; clear O_TRUNC so Open does not
 		// issue a redundant truncate.
 		opts.Flags &^= linux.O_TRUNC
 		fd, err := child.inode.Open(ctx, rp, &child, opts)
 		mnt.EndWrite()
-		child.DecRef(ctx)
 		if err != nil {
+			releaseCreateHandle(ctx, childI, opts.Flags)
+			child.DecRef(ctx)
 			return nil, err
 		}
+		child.DecRef(ctx)
 		parent.inode.Watches().Notify(ctx, pc, linux.IN_CREATE, 0, vfs.PathEvent, false /* unlinked */)
 		fd.SetCreated()
 		return fd, nil

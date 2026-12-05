@@ -81,10 +81,10 @@ type LandlockDetachingFilesystemImpl interface {
 	// LandlockFileDeletedOnSave returns true if the file that d, a dentry on
 	// the filesystem, represents counts as deleted when the filesystem saves
 	// it, so that VFS must detach the LandlockObject attached to d before a
-	// checkpoint. A file counts as deleted once d is dead, even if another
-	// hard link or an open file description keeps the file alive. A
-	// filesystem built on others also counts a file as deleted if it keeps a
-	// file of another filesystem alive that counts as deleted there; for
+	// checkpoint. For example, a gofer file counts as deleted once d is dead,
+	// even if another hard link or an open file description keeps the file
+	// alive. A filesystem built on others counts a file as deleted if it keeps
+	// a file of another filesystem alive that counts as deleted there; for
 	// example, an overlay file whose lower layer file was deleted on the
 	// layer's gofer filesystem. VFS calls LandlockFileDeletedOnSave only if
 	// LandlockDetachDeletedOnSave returns true, while it holds a reference on
@@ -106,6 +106,23 @@ type FilesystemImplStackDepth interface {
 	StackDepth() int
 }
 
+// LandlockRelinkingFilesystemImpl is an optional extension to
+// LandlockDetachingFilesystemImpl for filesystems on which a file that counts
+// as deleted can have another name.
+type LandlockRelinkingFilesystemImpl interface {
+	// LandlockRelinkOnSave returns, with a reference taken, a dentry of the
+	// file that d represents that the filesystem can save. For example, if a
+	// rule names a file through its hard link /a/f and /a/f is then unlinked,
+	// it returns a dentry of another hard link of the file. It returns nil if
+	// the file has no other name, and an error if the file has another name
+	// that the filesystem cannot find, so that the checkpoint fails rather
+	// than drop the rules on the file. VFS calls LandlockRelinkOnSave for
+	// each d for which LandlockFileDeletedOnSave returns true, and attaches
+	// the LandlockObject attached to d to the returned dentry instead of
+	// detaching it.
+	LandlockRelinkOnSave(ctx context.Context, d *Dentry) (*Dentry, error)
+}
+
 // PrepareSave prepares all filesystems for serialization.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
 	fss := vfs.GetFilesystems()
@@ -114,7 +131,9 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 			fs.DecRef(ctx)
 		}
 	}()
-	vfs.detachDeletedLandlockObjects(ctx, fss)
+	if err := vfs.detachDeletedLandlockObjects(ctx, fss); err != nil {
+		return err
+	}
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {
@@ -137,7 +156,7 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 // filesystems detach their own objects. Whether a file counts as deleted does
 // not depend on this order, since an overlay asks its layers' filesystems
 // about its layer files.
-func (vfs *VirtualFilesystem) detachDeletedLandlockObjects(ctx context.Context, fss []*Filesystem) {
+func (vfs *VirtualFilesystem) detachDeletedLandlockObjects(ctx context.Context, fss []*Filesystem) error {
 	type detaching struct {
 		fs  *Filesystem
 		ext LandlockDetachingFilesystemImpl
@@ -152,8 +171,17 @@ func (vfs *VirtualFilesystem) detachDeletedLandlockObjects(ctx context.Context, 
 		return ds[i].ext.LandlockStackDepth() > ds[j].ext.LandlockStackDepth()
 	})
 	for _, d := range ds {
-		d.fs.detachDeletedLandlockObjects(ctx, d.ext.LandlockFileDeletedOnSave)
+		var relink func(*Dentry) (*Dentry, error)
+		if r, ok := d.ext.(LandlockRelinkingFilesystemImpl); ok {
+			relink = func(vd *Dentry) (*Dentry, error) {
+				return r.LandlockRelinkOnSave(ctx, vd)
+			}
+		}
+		if err := d.fs.detachDeletedLandlockObjects(ctx, d.ext.LandlockFileDeletedOnSave, relink); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // PrepareSaveOptions contains options to

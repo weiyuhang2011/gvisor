@@ -256,7 +256,9 @@ func (s *fdSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDen
 	}
 	// kernfs calls Getlink with Filesystem.mu locked.
 	defer s.fs.DeferDecRefFD(file)
-	vd := file.VirtualDentry()
+	// An FD derived through the magic link names the same file as the
+	// original FD, even if overlay opened the original FD at a layer file.
+	vd := file.LandlockVirtualDentry()
 	vd.IncRef()
 	return vd, "", nil
 }

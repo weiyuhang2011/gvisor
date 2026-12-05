@@ -17,6 +17,7 @@ package vfs
 import (
 	"math"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -153,6 +154,27 @@ type DentryImpl interface {
 	// The caller does not need to hold a reference on the dentry.
 	// LandlockSlot must not acquire locks.
 	LandlockSlot() LandlockSlot
+}
+
+// DentryFileTypeProvider is an optional interface implemented by DentryImpls
+// that can report a file's type without I/O, so that Landlock can use the
+// local type as Linux's d_is_dir() does, instead of a stat that may refresh
+// attributes (e.g. FUSE_GETATTR).
+type DentryFileTypeProvider interface {
+	// FileType returns the file's type bits (S_IFMT).
+	FileType() linux.FileMode
+}
+
+// LandlockLayerKeyProvider is an optional interface implemented by DentryImpls
+// whose file has a filesystem-wide identity that its dentries do not share by
+// pointer. For example, every lookup of a FUSE file instantiates a new dentry
+// and inode, so its hard links share only the server's node ID, generation,
+// and file type. A stacking filesystem keys a layer file's Landlock object by
+// this identity so that hard links map to one object.
+type LandlockLayerKeyProvider interface {
+	// LandlockLayerKey returns a comparable key for the file, or nil if it
+	// has none.
+	LandlockLayerKey() any
 }
 
 // IncRef increments d's reference count.

@@ -424,6 +424,35 @@ func (d *dentry) getDirentsLocked(ctx context.Context, recordDirent func(name st
 	}
 }
 
+// unlinkedOnHost returns true if the host file of i has no link left, or if i
+// has no host file.
+func (i *inode) unlinkedOnHost(ctx context.Context) (bool, error) {
+	switch it := i.impl.(type) {
+	case *lisafsInode:
+		if !it.controlFD.Ok() {
+			return true, nil
+		}
+		var stat lisafs.Statx
+		if err := it.controlFD.StatTo(ctx, &stat); err != nil {
+			return false, err
+		}
+		return stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink == 0, nil
+	case *directfsInode:
+		if it.controlFD < 0 {
+			return true, nil
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstat(it.controlFD, &stat); err != nil {
+			return false, err
+		}
+		return stat.Nlink == 0, nil
+	case nil:
+		return true, nil
+	default:
+		panic("unknown inode implementation")
+	}
+}
+
 // Precondition: !d.isSynthetic().
 func (i *inode) flush(ctx context.Context) error {
 	i.handleMu.RLock()

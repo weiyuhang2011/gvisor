@@ -215,15 +215,17 @@ func (d *LandlockDomain) CheckOpenAccessFS(ctx context.Context, vd VirtualDentry
 
 // CheckLandlockCreateOpen checks an open with opts that creates a regular file
 // in directory parent against the Landlock domain of rp's credentials, as
-// ResolvingPath.CheckLandlock does. The open needs
-// LANDLOCK_ACCESS_FS_MAKE_REG and the rights to open the new file, all on
-// parent. It returns EACCES if the domain denies the open. The open does not
-// need LANDLOCK_ACCESS_FS_TRUNCATE, even with O_TRUNC, but a writable new file
-// description may truncate the new file only if the domain grants it on parent
-// (see FileDescription.landlockDeniedAccess).
+// ResolvingPath.CheckLandlock does. Creating the file needs
+// LANDLOCK_ACCESS_FS_MAKE_REG on parent; it returns EACCES if the domain
+// denies it. The check must pass before the file is created, while the name is
+// known to be free, so that a denied creation creates nothing.
 //
-// The check must pass before the file is created, while the name is known to
-// be free, so that a denied open creates nothing.
+// Opening the new file needs the open rights on parent, which the new file
+// inherits. As in Linux, where the open rights are checked after the file is
+// created, the caller checks them with CheckLandlockCreatedOpen once the file
+// exists. The open does not need LANDLOCK_ACCESS_FS_TRUNCATE, even with
+// O_TRUNC, but a writable new file description may truncate the new file only
+// if the domain grants it on parent (see FileDescription.landlockDeniedAccess).
 //
 // Preconditions: parent is a dentry of rp.Mount()'s filesystem. The caller
 // holds a reference on parent.
@@ -243,17 +245,38 @@ func (rp *ResolvingPath) checkLandlockCreateOpen(ctx context.Context, parent *De
 	if dom == nil {
 		return nil
 	}
-	accessFS := linux.LANDLOCK_ACCESS_FS_MAKE_REG | landlockAccessFSForOpen(opts, false /* isDir */)
-	if MayWriteFileWithOpenFlags(opts.Flags) {
-		if _, err := rp.checkLandlockOpenRegular(ctx, dom, parent, accessFS); err != nil {
-			return err
-		}
-		rp.flags |= rpflagsLandlockChecked
-		return nil
+	openAccessFS := landlockAccessFSForOpen(opts, false /* isDir */)
+	reqAccessFS := linux.LANDLOCK_ACCESS_FS_MAKE_REG | openAccessFS
+	writable := MayWriteFileWithOpenFlags(opts.Flags)
+	if writable {
+		reqAccessFS |= linux.LANDLOCK_ACCESS_FS_TRUNCATE
 	}
-	if err := rp.checkLandlock(ctx, dom, parent, accessFS); err != nil {
-		return err
+	denied := dom.deniedAccessFS(ctx, VirtualDentry{mount: rp.mount, dentry: parent}, reqAccessFS, &rp.deferred)
+	if denied&linux.LANDLOCK_ACCESS_FS_MAKE_REG != 0 {
+		return linuxerr.EACCES
 	}
-	rp.setLandlockDeniedFDAccess(landlockFDAccessFS)
+	rp.flags |= rpflagsLandlockChecked
+	// An open may try to create more than once, for example when a create
+	// fails with EEXIST and the name is now a symlink to another directory.
+	rp.flags &^= rpflagsLandlockOpenDenied
+	if denied&openAccessFS != 0 {
+		rp.flags |= rpflagsLandlockOpenDenied
+	}
+	if writable {
+		rp.setLandlockDeniedFDAccess(denied)
+	} else {
+		rp.setLandlockDeniedFDAccess(landlockFDAccessFS)
+	}
+	return nil
+}
+
+// CheckLandlockCreatedOpen returns EACCES if the Landlock domain of rp's
+// credentials denies the open of the regular file that the caller created
+// after the latest CheckLandlockCreateOpen on rp succeeded. The file stays in
+// place even if the open is denied, as in Linux.
+func (rp *ResolvingPath) CheckLandlockCreatedOpen() error {
+	if rp.flags&rpflagsLandlockOpenDenied != 0 {
+		return linuxerr.EACCES
+	}
 	return nil
 }

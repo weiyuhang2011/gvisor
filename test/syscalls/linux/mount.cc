@@ -858,6 +858,26 @@ TEST(MountTest, MountMoveSourceNotMounted) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+// mount(MS_MOVE) resolves its target (the mount point) before its source. When
+// both paths are bad, the target's error wins whichever errno it is, so these
+// two cases swap which path holds which error.
+TEST(MountTest, MountMoveResolvesTargetBeforeSource) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(root.path()));
+  const std::string under_file = JoinPath(file.path(), "x");     // ENOTDIR
+  const std::string missing = JoinPath(root.path(), "missing");  // ENOENT
+
+  // Bad source, missing target: the target's ENOENT wins.
+  EXPECT_THAT(mount(under_file.c_str(), missing.c_str(), "", MS_MOVE, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  // Missing source, bad target: the target's ENOTDIR wins.
+  EXPECT_THAT(mount(missing.c_str(), under_file.c_str(), "", MS_MOVE, nullptr),
+              SyscallFailsWithErrno(ENOTDIR));
+}
+
 TEST(MountTest, MountInfo) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 

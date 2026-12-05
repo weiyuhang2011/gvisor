@@ -645,6 +645,27 @@ func (d *Dentry) LandlockSlot() vfs.LandlockSlot {
 	return d.inode.LandlockSlot()
 }
 
+// FileType implements vfs.DentryFileTypeProvider.FileType. A kernfs inode's
+// type is local, so this does no I/O (unlike a stat on, e.g., FUSE).
+func (d *Dentry) FileType() linux.FileMode {
+	return d.inode.Mode().FileType()
+}
+
+// inodeLandlockLayerKeyProvider is implemented by Inodes whose file has a
+// filesystem-wide identity not shared by its dentries' pointers (e.g. FUSE,
+// keyed by node ID); see vfs.LandlockLayerKeyProvider.
+type inodeLandlockLayerKeyProvider interface {
+	LandlockLayerKey() any
+}
+
+// LandlockLayerKey implements vfs.LandlockLayerKeyProvider.LandlockLayerKey.
+func (d *Dentry) LandlockLayerKey() any {
+	if p, ok := d.inode.(inodeLandlockLayerKeyProvider); ok {
+		return p.LandlockLayerKey()
+	}
+	return nil
+}
+
 // OnZeroWatches implements vfs.Dentry.OnZeroWatches.
 func (d *Dentry) OnZeroWatches(context.Context) {}
 

@@ -1567,6 +1567,7 @@ cc_binary(
         ":landlock_util",
         "//test/util:capability_util",
         "//test/util:cleanup",
+        "//test/util:file_descriptor",
         "//test/util:fs_util",
         "//test/util:logging",
         "//test/util:multiprocess_util",
@@ -5888,6 +5889,7 @@ cc_binary(
     # We require additional UIDs for this test, so don't include the bazel
     # sandbox as standard.
     deps = select_gtest() + [
+        ":landlock_util",
         "//test/util:capability_util",
         "//test/util:cleanup",
         "//test/util:epoll_util",
@@ -5897,6 +5899,7 @@ cc_binary(
         "//test/util:fuse_util",
         "//test/util:logging",
         "//test/util:mount_util",
+        "//test/util:multiprocess_util",
         "//test/util:posix_error",
         "//test/util:save_util",
         "//test/util:signal_util",

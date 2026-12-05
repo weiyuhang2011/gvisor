@@ -41,6 +41,7 @@
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -2631,6 +2632,31 @@ TEST(LandlockV1Test, ProcEnvironOfUnsandboxedTargetDenied) {
   }));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
       << "exit status " << status;
+}
+
+TEST(LandlockV1Test, CreateRulesetTailNonzeroBeforeFault) {
+  ASSERT_LANDLOCK_ABI_SUPPORTED(1);
+
+  Mapping mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  ASSERT_THAT(mprotect(reinterpret_cast<void*>(mapping.endaddr() - kPageSize),
+                       kPageSize, PROT_NONE),
+              SyscallSucceeds());
+
+  const uintptr_t attr_addr = mapping.endaddr() - kPageSize - 64;
+  char* const attr = reinterpret_cast<char*>(attr_addr);
+  memset(attr, 0, 64);
+  const uint64_t fs_access = LANDLOCK_ACCESS_FS_READ_FILE;
+  memcpy(attr, &fs_access, sizeof(fs_access));
+  attr[32] = 1;
+  EXPECT_THAT(landlock_create_ruleset(
+                  reinterpret_cast<landlock_ruleset_attr*>(attr), 128, 0),
+              SyscallFailsWithErrno(E2BIG));
+
+  attr[32] = 0;
+  EXPECT_THAT(landlock_create_ruleset(
+                  reinterpret_cast<landlock_ruleset_attr*>(attr), 128, 0),
+              SyscallFailsWithErrno(EFAULT));
 }
 
 }  // namespace

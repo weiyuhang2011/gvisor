@@ -15,6 +15,8 @@
 package linux
 
 import (
+	"bytes"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -22,6 +24,32 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+// copyMountString copies in a NUL-terminated mount(2) string argument, reading
+// at most a page. A string without a NUL in that page is EINVAL, as in Linux's
+// copy_mount_string().
+func copyMountString(t *kernel.Task, addr hostarch.Addr) error {
+	_, err := t.CopyInString(addr, int(hostarch.PageSize))
+	if err == linuxerr.ENAMETOOLONG {
+		return linuxerr.EINVAL
+	}
+	return err
+}
+
+// copyMountOptions copies in the mount(2) data argument, reading up to a page
+// and tolerating a page without a NUL, as in Linux's copy_mount_options().
+func copyMountOptions(t *kernel.Task, addr hostarch.Addr) (string, error) {
+	buf := make([]byte, hostarch.PageSize)
+	n, err := t.CopyInBytes(addr, buf)
+	if n == 0 && err != nil {
+		return "", err
+	}
+	buf[len(buf)-1] = 0
+	if end := bytes.IndexByte(buf, 0); end >= 0 {
+		return string(buf[:end]), nil
+	}
+	return string(buf), nil
+}
 
 // Mount implements Linux syscall mount(2).
 func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
@@ -43,6 +71,29 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		flags = flags &^ linux.MS_MGC_MSK
 	}
 
+	// Linux copies in the type, source and data strings before resolving the
+	// target and running the Landlock check, so a bad pointer fails with
+	// EFAULT even when the target is missing or a Landlock domain would deny
+	// the mount. A NULL source or type is instead resolved later by each mount
+	// form. See fs/namespace.c: copy_mount_string(), copy_mount_options().
+	if typeAddr != 0 {
+		if err := copyMountString(t, typeAddr); err != nil {
+			return 0, nil, err
+		}
+	}
+	if sourceAddr != 0 {
+		if err := copyMountString(t, sourceAddr); err != nil {
+			return 0, nil, err
+		}
+	}
+	data := ""
+	if dataAddr != 0 {
+		var err error
+		if data, err = copyMountOptions(t, dataAddr); err != nil {
+			return 0, nil, err
+		}
+	}
+
 	const unsupported = linux.MS_UNBINDABLE | linux.MS_NODIRATIME
 
 	// Linux just allows passing any flags to mount(2) - it won't fail when
@@ -53,8 +104,6 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	// For null-terminated strings related to mount(2), Linux copies in at most
-	// a page worth of data. See fs/namespace.c:copy_mount_string().
 	targetPath, err := copyInPath(t, targetAddr)
 	if err != nil {
 		return 0, nil, err
@@ -64,6 +113,18 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		return 0, nil, err
 	}
 	defer target.Release(t)
+
+	if flags&linux.MS_NOUSER != 0 {
+		// Linux rejects MS_NOUSER after the target lookup, before
+		// security_sb_mount, so it wins over a Landlock denial.
+		vd, err := t.Kernel().VFS().GetDentryAt(t, creds, &target.pop, &vfs.GetDentryOptions{})
+		if err != nil {
+			return 0, nil, err
+		}
+		vd.DecRef(t)
+		return 0, nil, linuxerr.EINVAL
+	}
+
 	var opts vfs.MountOptions
 	if flags&(linux.MS_NOATIME|linux.MS_STRICTATIME) == linux.MS_NOATIME {
 		opts.Flags.NoATime = true
@@ -79,17 +140,6 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	}
 	if flags&linux.MS_RDONLY == linux.MS_RDONLY {
 		opts.ReadOnly = true
-	}
-	data := ""
-	if dataAddr != 0 {
-		// In Linux, a full page is always copied in regardless of null
-		// character placement, and the address is passed to each file system.
-		// Most file systems always treat this data as a string, though, and so
-		// do all of the ones we implement.
-		data, err = t.CopyInString(dataAddr, int(hostarch.PageSize))
-		if err != nil {
-			return 0, nil, err
-		}
 	}
 	opts.GetFilesystemOptions.Data = data
 	// A task with a Landlock domain gets EPERM once the target resolves,

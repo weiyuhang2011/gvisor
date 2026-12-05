@@ -14,9 +14,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/capability.h>
 #include <linux/fuse.h>
 #include <linux/prctl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -42,6 +44,7 @@
 #include "absl/strings/str_cat.h"
 #include "test/syscalls/linux/landlock_util.h"
 #include "test/util/cleanup.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -411,6 +414,384 @@ TEST(LandlockV1FuseTest, RenameIntoOwnSubdirectoryNeverReachesServer) {
   }));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
       << "exit status " << status;
+}
+
+// A FUSE request that ServeCreateOpen reports.
+struct FuseEvent {
+  uint32_t opcode;
+  uint64_t fh;
+};
+
+constexpr uint64_t kCreateFh = 77;
+constexpr uint64_t kOpenFh = 78;
+
+// Serves a FUSE filesystem on fd whose root directory is empty until
+// FUSE_CREATE creates node 2. It writes a FuseEvent to events for each
+// FUSE_CREATE, FUSE_OPEN and FUSE_RELEASE.
+void ServeCreateOpen(int fd, int events) {
+  constexpr fuse_attr kFile = {.ino = 2, .mode = S_IFREG | 0644, .nlink = 1};
+  bool created = false;
+  alignas(fuse_in_header) char buf[FUSE_MIN_READ_BUFFER];
+  for (;;) {
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < static_cast<ssize_t>(sizeof(fuse_in_header))) {
+      _exit(0);
+    }
+    const auto* in = reinterpret_cast<const fuse_in_header*>(buf);
+    struct {
+      fuse_out_header hdr;
+      union {
+        fuse_init_out init;
+        fuse_entry_out entry;
+        fuse_attr_out attr;
+        fuse_open_out open;
+        struct {
+          fuse_entry_out entry;
+          fuse_open_out open;
+        } create;
+      };
+    } out = {};
+    size_t len = 0;
+    FuseEvent event = {.opcode = in->opcode};
+    switch (in->opcode) {
+      case FUSE_FORGET:
+        continue;
+      case FUSE_INIT:
+        out.init.major = FUSE_KERNEL_VERSION;
+        out.init.minor = FUSE_KERNEL_MINOR_VERSION;
+        len = sizeof(out.init);
+        break;
+      case FUSE_LOOKUP:
+        if (in->nodeid != FUSE_ROOT_ID || !created ||
+            strcmp(buf + sizeof(*in), "new") != 0) {
+          out.hdr.error = -ENOENT;
+          break;
+        }
+        out.entry = {
+            .nodeid = 2, .entry_valid = 60, .attr_valid = 60, .attr = kFile};
+        len = sizeof(out.entry);
+        break;
+      case FUSE_GETATTR:
+        out.attr.attr_valid = 60;
+        if (in->nodeid == FUSE_ROOT_ID) {
+          out.attr.attr = {.ino = 1, .mode = S_IFDIR | 0777, .nlink = 2};
+        } else {
+          out.attr.attr = kFile;
+        }
+        len = sizeof(out.attr);
+        break;
+      case FUSE_CREATE:
+        created = true;
+        out.create.entry = {
+            .nodeid = 2, .entry_valid = 60, .attr_valid = 60, .attr = kFile};
+        out.create.open = {.fh = kCreateFh};
+        len = sizeof(out.create);
+        event.fh = kCreateFh;
+        break;
+      case FUSE_OPEN:
+        out.open = {.fh = kOpenFh};
+        len = sizeof(out.open);
+        event.fh = kOpenFh;
+        break;
+      case FUSE_RELEASE:
+        event.fh =
+            reinterpret_cast<const fuse_release_in*>(buf + sizeof(*in))->fh;
+        break;
+      default:
+        out.hdr.error = -ENOSYS;
+        break;
+    }
+    if (in->opcode == FUSE_CREATE || in->opcode == FUSE_OPEN ||
+        in->opcode == FUSE_RELEASE) {
+      TEST_PCHECK(write(events, &event, sizeof(event)) == sizeof(event));
+    }
+    out.hdr.len = sizeof(out.hdr) + len;
+    out.hdr.unique = in->unique;
+    if (write(fd, &out, out.hdr.len) < 0 && errno == ENODEV) {
+      _exit(0);
+    }
+  }
+}
+
+// Reads the next FuseEvent from events, waiting at most 10 seconds.
+PosixErrorOr<FuseEvent> NextFuseEvent(int events) {
+  struct pollfd pfd = {.fd = events, .events = POLLIN};
+  const int ready = RetryEINTR(poll)(&pfd, 1, 10000);
+  if (ready < 0) {
+    return PosixError(errno, "poll");
+  }
+  if (ready == 0) {
+    return PosixError(ETIMEDOUT, "no FUSE request");
+  }
+  FuseEvent event;
+  if (read(events, &event, sizeof(event)) != sizeof(event)) {
+    return PosixError(errno, "read");
+  }
+  return event;
+}
+
+// A file whose open Landlock denies after FUSE_CREATE created it stays, and
+// the file handle that FUSE_CREATE returned is released, so a later open of
+// the file sends FUSE_OPEN instead of reusing the handle.
+TEST(LandlockV1FuseTest, DeniedOpenAfterCreateReleasesCreateHandle) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // The FUSE server below is a process of this test.
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  const TempPath mnt = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_CLOEXEC), SyscallSucceeds());
+  const FileDescriptor events_read(pipe_fds[0]);
+  const FileDescriptor events_write(pipe_fds[1]);
+  const int fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+  ASSERT_THAT(fuse_fd, SyscallSucceeds());
+  const std::string opts =
+      absl::StrCat("fd=", fuse_fd, ",user_id=0,group_id=0,rootmode=40000");
+  ASSERT_THAT(mount("fuse", mnt.path().c_str(), "fuse", MS_NODEV | MS_NOSUID,
+                    opts.c_str()),
+              SyscallSucceeds());
+  const pid_t server = fork();
+  if (server == 0) {
+    ServeCreateOpen(fuse_fd, events_write.get());
+  }
+  close(fuse_fd);
+  ASSERT_THAT(server, SyscallSucceeds());
+  auto cleanup = Cleanup([&] {
+    kill(server, SIGKILL);
+    waitpid(server, nullptr, 0);
+    umount2(mnt.path().c_str(), MNT_DETACH);
+  });
+
+  static std::string parent;
+  static std::string target;
+  parent = mnt.path();
+  target = JoinPath(mnt.path(), "new");
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                  parent, LANDLOCK_ACCESS_FS_MAKE_REG);
+    _exit(ClassifyFs(open(target.c_str(), O_WRONLY | O_CREAT, 0644)));
+  }));
+  ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+
+  FuseEvent event = ASSERT_NO_ERRNO_AND_VALUE(NextFuseEvent(events_read.get()));
+  EXPECT_EQ(event.opcode, FUSE_CREATE);
+  event = ASSERT_NO_ERRNO_AND_VALUE(NextFuseEvent(events_read.get()));
+  EXPECT_EQ(event.opcode, FUSE_RELEASE);
+  EXPECT_EQ(event.fh, kCreateFh);
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(target, O_RDONLY | O_CLOEXEC));
+  event = ASSERT_NO_ERRNO_AND_VALUE(NextFuseEvent(events_read.get()));
+  EXPECT_EQ(event.opcode, FUSE_OPEN);
+  EXPECT_EQ(event.fh, kOpenFh);
+}
+
+// Serves a FUSE filesystem on fd whose root holds directories "a" (node 2) and
+// "b" (node 3). Unless link_exists is true, a/link is missing until FUSE_CREATE
+// of it fails with EEXIST, as if another client had just created it. Once it
+// exists, a/link is a symlink (node 4) to link_target. FUSE_CREATE in "b"
+// creates b/file (node 5).
+void ServeCreateConflict(int fd, const char* link_target, bool link_exists) {
+  constexpr uint64_t kDirA = 2;
+  constexpr uint64_t kDirB = 3;
+  constexpr uint64_t kLink = 4;
+  constexpr uint64_t kFile = 5;
+  bool linked = link_exists;
+  bool created = false;
+  const auto attr = [&](uint64_t node) -> fuse_attr {
+    switch (node) {
+      case kLink:
+        return {.ino = kLink,
+                .size = strlen(link_target),
+                .mode = S_IFLNK | 0777,
+                .nlink = 1};
+      case kFile:
+        return {.ino = kFile, .mode = S_IFREG | 0644, .nlink = 1};
+      default:
+        return {.ino = node, .mode = S_IFDIR | 0777, .nlink = 2};
+    }
+  };
+  alignas(fuse_in_header) char buf[FUSE_MIN_READ_BUFFER];
+  for (;;) {
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < static_cast<ssize_t>(sizeof(fuse_in_header))) {
+      _exit(0);
+    }
+    const auto* in = reinterpret_cast<const fuse_in_header*>(buf);
+    struct {
+      fuse_out_header hdr;
+      union {
+        fuse_init_out init;
+        fuse_entry_out entry;
+        fuse_attr_out attr;
+        struct {
+          fuse_entry_out entry;
+          fuse_open_out open;
+        } create;
+        char link[PATH_MAX];
+      };
+    } out = {};
+    size_t len = 0;
+    switch (in->opcode) {
+      case FUSE_FORGET:
+        continue;
+      case FUSE_INIT:
+        out.init.major = FUSE_KERNEL_VERSION;
+        out.init.minor = FUSE_KERNEL_MINOR_VERSION;
+        len = sizeof(out.init);
+        break;
+      case FUSE_LOOKUP: {
+        const char* name = buf + sizeof(*in);
+        uint64_t node = 0;
+        if (in->nodeid == FUSE_ROOT_ID && strcmp(name, "a") == 0) {
+          node = kDirA;
+        } else if (in->nodeid == FUSE_ROOT_ID && strcmp(name, "b") == 0) {
+          node = kDirB;
+        } else if (in->nodeid == kDirA && strcmp(name, "link") == 0 &&
+                   linked) {
+          node = kLink;
+        } else if (in->nodeid == kDirB && strcmp(name, "file") == 0 &&
+                   created) {
+          node = kFile;
+        } else {
+          out.hdr.error = -ENOENT;
+          break;
+        }
+        out.entry = {.nodeid = node,
+                     .entry_valid = 60,
+                     .attr_valid = 60,
+                     .attr = attr(node)};
+        len = sizeof(out.entry);
+        break;
+      }
+      case FUSE_GETATTR:
+        out.attr = {.attr_valid = 60, .attr = attr(in->nodeid)};
+        len = sizeof(out.attr);
+        break;
+      case FUSE_READLINK:
+        len = strlen(link_target);
+        memcpy(out.link, link_target, len);
+        break;
+      case FUSE_CREATE:
+        if (in->nodeid != kDirB) {
+          linked = true;
+          out.hdr.error = -EEXIST;
+          break;
+        }
+        created = true;
+        out.create.entry = {.nodeid = kFile,
+                            .entry_valid = 60,
+                            .attr_valid = 60,
+                            .attr = attr(kFile)};
+        len = sizeof(out.create);
+        break;
+      case FUSE_FLUSH:
+      case FUSE_RELEASE:
+        break;
+      default:
+        out.hdr.error = -ENOSYS;
+        break;
+    }
+    out.hdr.len = sizeof(out.hdr) + len;
+    out.hdr.unique = in->unique;
+    if (write(fd, &out, out.hdr.len) < 0 && errno == ENODEV) {
+      _exit(0);
+    }
+  }
+}
+
+// When FUSE_CREATE fails with EEXIST because the name became a symlink to
+// another directory, gVisor follows the symlink and creates the file there,
+// and the open of the new file depends only on that directory. Linux returns
+// EEXIST instead.
+TEST(LandlockV1FuseTest, CreateRetryChecksOpenInFinalDirectory) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // The FUSE server below is a process of this test.
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  constexpr uint64_t kCreate = LANDLOCK_ACCESS_FS_MAKE_REG;
+  constexpr uint64_t kWrite = LANDLOCK_ACCESS_FS_WRITE_FILE;
+  struct Case {
+    const char* name;
+    // a/link is a symlink before the open, so no create fails.
+    bool link_exists;
+    // a/link points to b/file on the FUSE mount instead of a directory
+    // outside of it.
+    bool same_mount;
+    uint64_t access_a;
+    uint64_t access_b;
+    // The result of the open, and whether it leaves b/file, on gVisor.
+    int want;
+    bool want_file;
+  };
+  const Case cases[] = {
+      {"LinkExists", true, false, kCreate, kCreate | kWrite, kErrOk, true},
+      {"WriteAllowedInBoth", false, false, kCreate | kWrite, kCreate | kWrite,
+       kErrOk, true},
+      {"WriteDeniedInFirstDirectory", false, false, kCreate, kCreate | kWrite,
+       kErrOk, true},
+      {"WriteDeniedInFinalDirectory", false, false, kCreate | kWrite, kCreate,
+       kErrAcces, true},
+      {"CreateDeniedInFinalDirectory", false, false, kCreate | kWrite, kWrite,
+       kErrAcces, false},
+      {"SameMountWriteDeniedInFirstDirectory", false, true, kCreate,
+       kCreate | kWrite, kErrOk, true},
+      {"SameMountWriteDeniedInFinalDirectory", false, true, kCreate | kWrite,
+       kCreate, kErrAcces, true},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const TempPath outside = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    const TempPath mnt = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    const int fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    ASSERT_THAT(fuse_fd, SyscallSucceeds());
+    const std::string opts =
+        absl::StrCat("fd=", fuse_fd, ",user_id=0,group_id=0,rootmode=40000");
+    ASSERT_THAT(mount("fuse", mnt.path().c_str(), "fuse", MS_NODEV | MS_NOSUID,
+                      opts.c_str()),
+                SyscallSucceeds());
+    const std::string dir_a = JoinPath(mnt.path(), "a");
+    const std::string dir_b =
+        c.same_mount ? JoinPath(mnt.path(), "b") : outside.path();
+    const std::string link = JoinPath(dir_a, "link");
+    const std::string file = JoinPath(dir_b, "file");
+    const std::string target = c.same_mount ? "../b/file" : file;
+    const pid_t server = fork();
+    if (server == 0) {
+      ServeCreateConflict(fuse_fd, target.c_str(), c.link_exists);
+    }
+    close(fuse_fd);
+    ASSERT_THAT(server, SyscallSucceeds());
+    auto cleanup = Cleanup([&] {
+      kill(server, SIGKILL);
+      waitpid(server, nullptr, 0);
+      umount2(mnt.path().c_str(), MNT_DETACH);
+    });
+
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      ApplyTwoDirPolicy(kCreate | kWrite, dir_a, c.access_a, dir_b,
+                        c.access_b);
+      _exit(ClassifyErrno(
+          open(link.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600)));
+    }));
+    struct stat st;
+    const bool have_file = stat(file.c_str(), &st) == 0;
+    // Linux returns the EEXIST of FUSE_CREATE without another lookup.
+    const bool fails_with_eexist = !c.link_exists && !IsRunningOnGvisor();
+    const int want = fails_with_eexist ? kErrExist : c.want;
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == want)
+        << "exit status " << status;
+    EXPECT_EQ(have_file, !fails_with_eexist && c.want_file);
+  }
 }
 
 TEST(LandlockV1FuseTest, RenameLookupEexistReturnsEexist) {
