@@ -343,6 +343,12 @@ func (s *Stack) unlockSrcAndDst(ctx context.Context, ns *inet.Namespace) {
 func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace) *syserr.Error {
 	src := s
 	changed := false
+	// Like Linux, report the changes made before a later attribute fails.
+	defer func() {
+		if changed {
+			src.sendChangeEvent(ctx, id)
+		}
+	}()
 	nicInfo, ok := src.Stack.SingleNICInfo(id)
 	if !ok {
 		return syserr.ErrUnknownNICID
@@ -353,8 +359,23 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	if setFlags {
 		var err *syserr.Error
 		if want, err = combineLinkFlags(nicInfo.Flags, flags, change); err != nil {
-			ctx.Warningf("Unsupported interface flag change: ifi_flags %#x, ifi_change %#x", flags, change)
+			ctx.Debugf("Unsupported interface flag change: ifi_flags %#x, ifi_change %#x", flags, change)
 			return err
+		}
+	}
+
+	// Like Linux's netlink attribute policy, reject malformed attributes
+	// before the device changes.
+	for t, v := range linkAttrs {
+		switch t {
+		case linux.IFLA_MTU, linux.IFLA_MASTER, linux.IFLA_TXQLEN:
+			if _, ok := v.Uint32(); !ok {
+				return syserr.ErrInvalidArgument
+			}
+		case linux.IFLA_ADDRESS:
+			if len(v) != tcpip.LinkAddressSize {
+				return syserr.ErrInvalidArgument
+			}
 		}
 	}
 
@@ -385,48 +406,33 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		// the peer interface if this interface is part of a veth pair.
 	}
 
-	for t, v := range linkAttrs {
-		switch t {
-		case linux.IFLA_MASTER:
-			// Enslavement is applied after the up/down change below, to match
-			// Linux's do_setlink, which calls do_set_master after
-			// dev_change_flags.
-		case linux.IFLA_ADDRESS:
-			if len(v) != tcpip.LinkAddressSize {
-				return syserr.ErrInvalidArgument
-			}
-			addr := tcpip.LinkAddress(v)
-			if nicInfo.LinkAddress == addr {
-				continue
-			}
+	// Like Linux's do_setlink, apply the address, MTU and name in this order,
+	// before the flags and the master.
+	if v, ok := linkAttrs[linux.IFLA_ADDRESS]; ok {
+		if addr := tcpip.LinkAddress(v); nicInfo.LinkAddress != addr {
 			if err := src.Stack.SetNICAddress(id, addr); err != nil {
 				return syserr.TranslateNetstackError(err)
 			}
 			changed = true
-		case linux.IFLA_IFNAME:
-			if nicInfo.Name == v.String() {
-				continue
-			}
-			if err := src.Stack.SetNICName(id, v.String()); err != nil {
-				return syserr.TranslateNetstackError(err)
-			}
-			changed = true
-		case linux.IFLA_MTU:
-			mtu, ok := v.Uint32()
-			if !ok {
-				return syserr.ErrInvalidArgument
-			}
-			if nicInfo.MTU == mtu {
-				continue
-			}
+		}
+	}
+	if v, ok := linkAttrs[linux.IFLA_MTU]; ok {
+		if mtu, _ := v.Uint32(); nicInfo.MTU != mtu {
 			if err := src.Stack.SetNICMTU(id, mtu); err != nil {
 				return syserr.TranslateNetstackError(err)
 			}
 			changed = true
-		case linux.IFLA_TXQLEN:
-			// TODO(b/340388892): support IFLA_TXQLEN.
 		}
 	}
+	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
+		if nicInfo.Name != v.String() {
+			if err := src.Stack.SetNICName(id, v.String()); err != nil {
+				return syserr.TranslateNetstackError(err)
+			}
+			changed = true
+		}
+	}
+	// TODO(b/340388892): support IFLA_TXQLEN.
 
 	// Apply the administrative up/down change after the attribute changes
 	// above. Skip it, like the attribute changes do, when the interface is
@@ -442,11 +448,7 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	// Apply enslavement (IFLA_MASTER) after the up/down change, matching
 	// Linux's do_setlink ordering.
 	if v, ok := linkAttrs[linux.IFLA_MASTER]; ok {
-		master, ok := v.Uint32()
-		if !ok {
-			return syserr.ErrInvalidArgument
-		}
-		if master != 0 {
+		if master, _ := v.Uint32(); master != 0 {
 			if mid, ok := src.Stack.GetNICCoordinatorID(id); !ok || mid != tcpip.NICID(master) {
 				if err := src.Stack.SetNICCoordinator(id, tcpip.NICID(master)); err != nil {
 					return syserr.TranslateNetstackError(err)
@@ -454,10 +456,6 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 				changed = true
 			}
 		}
-	}
-
-	if changed {
-		src.sendChangeEvent(ctx, id)
 	}
 	return nil
 }

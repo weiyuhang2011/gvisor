@@ -17,6 +17,7 @@
 #include <ifaddrs.h>
 #include <poll.h>
 #include <sched.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -37,6 +38,7 @@
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h>
@@ -4230,6 +4232,7 @@ PosixError WaitBindable(const struct sockaddr_in6& addr) {
 // address, and bringing it down removes the address.
 TEST(NetlinkRouteTest, VethLinkLocalAddrOnUpDown) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
   // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
   const DisableSave ds;
@@ -4276,9 +4279,68 @@ TEST(NetlinkRouteTest, VethLinkLocalAddrOnUpDown) {
   ASSERT_NO_ERRNO(LinkChangeFlags(veth1, 0, IFF_UP));
   EXPECT_THAT(Bindable(addr), IsPosixErrorOkAndHolds(false));
 
-  // Bringing it back up assigns the address again.
-  ASSERT_NO_ERRNO(LinkChangeFlags(veth1, IFF_UP, IFF_UP));
-  EXPECT_NO_ERRNO(WaitBindable(addr));
+  // Bringing it back up through the ioctl must also assign the address.
+  const FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  struct ifreq ifr = {};
+  snprintf(ifr.ifr_name, IFNAMSIZ, "veth1");
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
+  ifr.ifr_flags |= IFF_UP;
+  ASSERT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr), SyscallSucceeds());
+  ASSERT_NO_ERRNO(WaitBindable(addr));
+  ifr.ifr_flags &= ~IFF_UP;
+  ASSERT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr), SyscallSucceeds());
+  EXPECT_THAT(Bindable(addr), IsPosixErrorOkAndHolds(false));
+}
+
+TEST(NetlinkRouteTest, InvalidMtuPrecedesRename) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
+  const FileDescriptor original_ns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  Cleanup restore_netns([&] {
+    EXPECT_THAT(setns(original_ns.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+  const auto tun = Open("/dev/net/tun", O_RDWR);
+  SKIP_IF(!tun.ok() && tun.error().errno_value() == ENOENT);
+  ASSERT_NO_ERRNO(tun);
+  struct ifreq ifr = {};
+  snprintf(ifr.ifr_name, IFNAMSIZ, "mtuorder0");
+  ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+  ASSERT_THAT(ioctl(tun.ValueOrDie().get(), TUNSETIFF, &ifr),
+              SyscallSucceeds());
+  const unsigned index = if_nametoindex(ifr.ifr_name);
+  ASSERT_NE(index, 0);
+  char newname[IFNAMSIZ];
+  snprintf(newname, sizeof(newname), "r%u", index);
+  ASSERT_EQ(if_nametoindex(newname), 0);
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct {
+    struct nlmsghdr hdr;
+    struct ifinfomsg info;
+    char attrs[RTA_SPACE(IFNAMSIZ) + RTA_SPACE(sizeof(uint32_t))];
+  } req = {};
+  req.hdr.nlmsg_type = RTM_NEWLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = kSeq;
+  req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.info));
+  req.info.ifi_index = index;
+  const uint32_t mtu = 1;
+  addattr(&req.hdr, sizeof(req), IFLA_IFNAME, newname, strlen(newname) + 1);
+  addattr(&req.hdr, sizeof(req), IFLA_MTU, &mtu, sizeof(mtu));
+  // Go map iteration order varies, so repeat the request to catch an
+  // implementation that applies the attributes in map order.
+  for (uint32_t seq = kSeq; seq < kSeq + 32; ++seq) {
+    req.hdr.nlmsg_seq = seq;
+    ASSERT_THAT(NetlinkRequestAckOrError(fd, seq, &req, req.hdr.nlmsg_len),
+                PosixErrorIs(EINVAL));
+    ASSERT_EQ(if_nametoindex(ifr.ifr_name), index);
+  }
 }
 
 TEST(NetlinkRouteTest, BridgeAddUnnamed) {
