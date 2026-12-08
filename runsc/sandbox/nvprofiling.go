@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"syscall"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -29,9 +31,9 @@ import (
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
-// profilingDriverVersion is the NVIDIA driver that runsc-nvprofiler is
+// profilingDriverVersions are the NVIDIA drivers that runsc-nvprofiler is
 // qualified with.
-const profilingDriverVersion = "580.105.08"
+var profilingDriverVersions = []string{"580.105.08", "595.71.05"}
 
 // profilingSupported returns why runsc-nvprofiler cannot run on this host, or
 // nil.
@@ -39,8 +41,8 @@ func profilingSupported(conf *config.Config, driverVersion string) error {
 	if conf.Rootless {
 		return fmt.Errorf("runsc-nvprofiler needs a root launcher")
 	}
-	if driverVersion != profilingDriverVersion {
-		return fmt.Errorf("NVIDIA driver %q is not qualified for runsc-nvprofiler, want %s", driverVersion, profilingDriverVersion)
+	if !slices.Contains(profilingDriverVersions, driverVersion) {
+		return fmt.Errorf("NVIDIA driver %q is not qualified for runsc-nvprofiler, want one of %s", driverVersion, strings.Join(profilingDriverVersions, ", "))
 	}
 	return nil
 }

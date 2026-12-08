@@ -27,9 +27,11 @@ func TestProfilingSupported(t *testing.T) {
 		driver   string
 		ok       bool
 	}{
-		{name: "supported", driver: profilingDriverVersion, ok: true},
-		{name: "rootless", rootless: true, driver: profilingDriverVersion},
+		{name: "580 branch", driver: "580.105.08", ok: true},
+		{name: "595 branch", driver: "595.71.05", ok: true},
+		{name: "rootless", rootless: true, driver: "580.105.08"},
 		{name: "unqualified driver", driver: "580.82.09"},
+		{name: "unqualified build of a qualified branch", driver: "595.91.14"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := profilingSupported(&config.Config{Rootless: tc.rootless}, tc.driver); (err == nil) != tc.ok {
