@@ -1416,7 +1416,7 @@ func Init() {
 			}
 			return abi
 		})
-		v595_71_05 := addUnsupportedDriverABI(595, 71, 05, v595_44_02)
+		v595_71_05 := addDriverABI(595, 71, 05, "36203b8960b7e49c8a42f6ba1f5863cde34a05e93d2b24b798af06dd846f6b82", "5f32a5a12d347452937780135a44c8866f5e1bf3b347f4a29ba31ba0d6563eef", v595_44_02)
 
 		// The following versions exist on the "595" branch, which was branched
 		// from the main branch at 595.71.05. 595.91.07 is not registered
