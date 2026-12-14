@@ -821,14 +821,32 @@ afterTrailingSymlink:
 		if err := mnt.CheckBeginWrite(); err != nil {
 			return nil, err
 		}
-		defer mnt.EndWrite()
 		if err := rp.CheckLandlockCreateOpen(ctx, parent.VFSDentry(), &opts); err != nil {
+			mnt.EndWrite()
 			return nil, err
 		}
 		// Create and open the child.
-		childI, err := parent.inode.NewFile(ctx, pc, opts)
-		if err != nil {
-			return nil, err
+		childI, createErr := parent.inode.NewFile(ctx, pc, opts)
+		if createErr != nil {
+			mnt.EndWrite()
+			if linuxerr.Equals(linuxerr.EEXIST, createErr) && !mustCreate {
+				// The file was created concurrently (for example, on an
+				// external FUSE server). Re-resolve and fall through to the
+				// existing-file path so open and O_TRUNC checks run on it.
+				child, followedSymlink, err = fs.stepExistingLocked(ctx, rp, parent)
+				if followedSymlink {
+					if err != nil {
+						return nil, err
+					}
+					start = parent
+					goto afterTrailingSymlink
+				}
+				if err != nil {
+					return nil, err
+				}
+				goto openExisting
+			}
+			return nil, createErr
 		}
 		var child Dentry
 		child.Init(fs, childI)
@@ -837,7 +855,11 @@ afterTrailingSymlink:
 		// its destruction while fs.mu is unlocked.
 		child.IncRef()
 		unlock()
+		// The file was just created empty; clear O_TRUNC so Open does not
+		// issue a redundant truncate.
+		opts.Flags &^= linux.O_TRUNC
 		fd, err := child.inode.Open(ctx, rp, &child, opts)
+		mnt.EndWrite()
 		child.DecRef(ctx)
 		if err != nil {
 			return nil, err
@@ -849,6 +871,7 @@ afterTrailingSymlink:
 	if err != nil {
 		return nil, err
 	}
+openExisting:
 	// Open existing file or follow symlink.
 	if mustCreate {
 		return nil, linuxerr.EEXIST
@@ -862,17 +885,20 @@ afterTrailingSymlink:
 	if err := rp.CheckOpenExistingFile(ctx, child.VFSDentry(), child.inode.Mode(), false /* copiesUpForWrite */, &opts); err != nil {
 		return nil, err
 	}
-	if trunc && child.isRegular() {
+	truncRegular := trunc && child.isRegular()
+	if truncRegular {
 		if err := mnt.CheckBeginWrite(); err != nil {
 			return nil, err
 		}
-		defer mnt.EndWrite()
 	}
 	// Open may block so we need to unlock fs.mu. IncRef child to prevent
 	// its destruction while fs.mu is unlocked.
 	child.IncRef()
 	unlock()
 	fd, err := child.inode.Open(ctx, rp, child, opts)
+	if truncRegular {
+		mnt.EndWrite()
+	}
 	child.DecRef(ctx)
 	return fd, err
 }
@@ -1225,8 +1251,9 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		}
 		// truncate(2) checks write permission on the file (EACCES, or EPERM
 		// for an immutable file), then that the mount is writable (EROFS),
-		// and then the inode's own checks. The write permission check uses
-		// cached attributes, so that it does not ask a FUSE server.
+		// then Landlock, and then the inode's own checks. The write
+		// permission check uses cached attributes, so that it does not ask a
+		// FUSE server.
 		if opts.NeedWritePerm {
 			if err := checkCachedPermissions(ctx, d.inode, rp.Credentials(), vfs.MayWrite); err != nil {
 				fs.mu.RUnlock()
@@ -1235,6 +1262,11 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		}
 		mnt = rp.Mount()
 		if err := mnt.CheckBeginWrite(); err != nil {
+			fs.mu.RUnlock()
+			return err
+		}
+		if err := rp.CheckLandlockSetStat(ctx, d.VFSDentry(), linux.ModeRegular, &opts); err != nil {
+			mnt.EndWrite()
 			fs.mu.RUnlock()
 			return err
 		}
@@ -1568,7 +1600,8 @@ func (fs *Filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 // LandlockCheckedOps implements vfs.LandlockCheckingFilesystemImpl.LandlockCheckedOps.
 func (*Filesystem) LandlockCheckedOps() vfs.LandlockOps {
 	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
-		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename |
+		vfs.LandlockOpTruncate
 }
 
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.

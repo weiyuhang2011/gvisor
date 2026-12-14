@@ -752,8 +752,12 @@ func (*inode) IterDirents(ctx context.Context, mnt *vfs.Mount, callback vfs.Iter
 
 // NewFile implements kernfs.Inode.NewFile.
 func (i *inode) NewFile(ctx context.Context, name string, opts vfs.OpenOptions) (kernfs.Inode, error) {
-	opts.Flags &= linux.O_ACCMODE | linux.O_CREAT | linux.O_EXCL | linux.O_TRUNC |
+	// Exclude O_TRUNC and require O_EXCL on FUSE_CREATE so a concurrently
+	// created existing file on the FUSE server is not truncated without
+	// passing through the existing-file open and Landlock checks.
+	opts.Flags &= linux.O_ACCMODE | linux.O_CREAT | linux.O_EXCL |
 		linux.O_DIRECTORY | linux.O_NOFOLLOW | linux.O_NONBLOCK | linux.O_NOCTTY
+	opts.Flags |= linux.O_EXCL
 	if !i.fs.conn.noCreate.Load() {
 		in := linux.FUSECreateIn{
 			CreateMeta: linux.FUSECreateMeta{
