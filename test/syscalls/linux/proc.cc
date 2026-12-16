@@ -19,6 +19,7 @@
 #include <features.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <linux/futex.h>
 #include <linux/limits.h>
 #include <linux/magic.h>
 #include <linux/prctl.h>
@@ -2965,6 +2966,317 @@ TEST(ProcPidSymlink, SubprocessExited) {
 
   EXPECT_THAT(ReadlinkWhileExited("ns/user", buf, sizeof(buf)),
               SyscallFailsWithErrno(ESRCH));
+}
+
+// Runs as PID 1 of a new PID namespace: writes a byte to ready_fd, waits for a
+// byte on go_fd, then exits. It runs in a child of a multithreaded process, so
+// it may only call async-signal-safe functions.
+using PIDNamespaceInit = void (*)(int ready_fd, int go_fd);
+
+// An init's PID, and the inode and link text that its /proc/[pid]/ns/pid link
+// resolves to while the init is alive.
+struct PIDNamespaceIdentity {
+  pid_t pid = 0;
+  ino_t ino = 0;
+  std::string link;
+};
+
+// Resolves the PID namespace links of init from several threads while init
+// exits, until it is a zombie and the readers finish their current lookups.
+// Each resolution must reach init's namespace or fail with ESRCH, EACCES or,
+// unless hold_namespace_fd is set, ENOENT. If hold_namespace_fd is set, an
+// open file keeps the namespace alive; otherwise only init's thread group
+// holds a lasting reference on it.
+void ResolvePIDNamespaceLinksDuringInitExit(PIDNamespaceInit init,
+                                            bool hold_namespace_fd) {
+  const DisableSave ds;  // Too many syscalls.
+
+  constexpr int kIterations = 10;
+  constexpr uint64_t kWarmupAttempts = 16;
+  struct stat self_st;
+  ASSERT_THAT(stat("/proc/self/ns/pid", &self_st), SyscallSucceeds());
+
+  // Readers may use an identity until they are joined, so it must outlive
+  // them.
+  std::vector<PIDNamespaceIdentity> identities(kIterations);
+  std::atomic<bool> stop = false;
+  // A reader counts itself in in_flight before it loads current, so once
+  // current is cleared and in_flight drops to zero, no reader still uses the
+  // previous identity.
+  std::atomic<const PIDNamespaceIdentity*> current = nullptr;
+  std::atomic<int> in_flight = 0;
+  std::atomic<uint64_t> attempts = 0;
+  absl::Mutex mu;
+  std::string first_failure;
+  auto record_failure = [&](std::string failure) {
+    absl::MutexLock lock(mu);
+    if (first_failure.empty()) {
+      first_failure = std::move(failure);
+    }
+  };
+  auto scan = [&] {
+    char paths[2][64] = {};
+    const PIDNamespaceIdentity* last = nullptr;
+    for (uint64_t n = 0; !stop.load(std::memory_order_relaxed); ++n) {
+      in_flight.fetch_add(1);
+      const PIDNamespaceIdentity* id = current.load();
+      if (id == nullptr) {
+        in_flight.fetch_sub(1);
+        sched_yield();
+        continue;
+      }
+      if (id != last) {
+        snprintf(paths[0], sizeof(paths[0]), "/proc/%d/ns/pid", id->pid);
+        snprintf(paths[1], sizeof(paths[1]), "/proc/%d/task/%d/ns/pid", id->pid,
+                 id->pid);
+        last = id;
+      }
+      const char* path = paths[n % 2];
+      const char* op;
+      int ret;
+      int err = 0;
+      std::string reached;
+      switch (n % 3) {
+        case 0: {
+          op = "open";
+          ret = open(path, O_RDONLY);
+          if (ret < 0) {
+            err = errno;
+            break;
+          }
+          struct stat st;
+          if (fstat(ret, &st) != 0) {
+            reached = absl::StrCat("fstat errno ", errno);
+          } else if (st.st_ino != id->ino) {
+            reached = absl::StrCat("inode ", st.st_ino);
+          }
+          close(ret);
+          break;
+        }
+        case 1: {
+          op = "readlink";
+          char buf[64];
+          ret = readlink(path, buf, sizeof(buf));
+          if (ret < 0) {
+            err = errno;
+          } else if (absl::string_view(buf, ret) != id->link) {
+            reached = std::string(buf, ret);
+          }
+          break;
+        }
+        default: {
+          op = "stat";
+          struct stat st;
+          ret = stat(path, &st);
+          if (ret < 0) {
+            err = errno;
+          } else if (st.st_ino != id->ino) {
+            reached = absl::StrCat("inode ", st.st_ino);
+          }
+          break;
+        }
+      }
+      if (!reached.empty()) {
+        record_failure(absl::StrCat(op, " ", path, " reached ", reached,
+                                    ", want ", id->link));
+      } else if (ret < 0 && err != ESRCH && err != EACCES &&
+                 (err != ENOENT || hold_namespace_fd)) {
+        record_failure(absl::StrCat(op, " ", path, " failed with errno ", err));
+      }
+      in_flight.fetch_sub(1);
+      attempts.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  ScopedThread reader1(scan);
+  ScopedThread reader2(scan);
+  ScopedThread reader3(scan);
+  ScopedThread reader4(scan);
+  // Stop the readers before they are joined, including on a failed assertion.
+  auto stop_readers =
+      Cleanup([&] { stop.store(true, std::memory_order_relaxed); });
+  // Readers must be done with a child's PID before the child is reaped and
+  // its PID can be reused.
+  auto stop_resolving = [&] {
+    current.store(nullptr);
+    while (in_flight.load() != 0) {
+      sched_yield();
+    }
+  };
+
+  for (int i = 0; i < kIterations; ++i) {
+    int ready_fds[2], go_fds[2];
+    ASSERT_THAT(pipe(ready_fds), SyscallSucceeds());
+    FileDescriptor ready_read(ready_fds[0]), ready_write(ready_fds[1]);
+    ASSERT_THAT(pipe(go_fds), SyscallSucceeds());
+    FileDescriptor go_read(go_fds[0]), go_write(go_fds[1]);
+
+    const pid_t child = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+    if (child == 0) {
+      // Without its own write end, the child sees EOF on go_fd if the parent
+      // bails out.
+      ready_read.CloseSignalSafe();
+      go_write.CloseSignalSafe();
+      init(ready_write.get(), go_read.get());
+      _exit(1);
+    }
+    ASSERT_THAT(child, SyscallSucceeds());
+    auto reap_child = Cleanup([&stop_resolving, child] {
+      stop_resolving();
+      kill(child, SIGKILL);
+      RetryEINTR(waitpid)(child, nullptr, 0);
+    });
+    ready_write.reset();
+    go_read.reset();
+
+    char c;
+    ASSERT_THAT(ReadFd(ready_read.get(), &c, 1), SyscallSucceedsWithValue(1));
+
+    PIDNamespaceIdentity& id = identities[i];
+    id.pid = child;
+    const std::string paths[] = {
+        absl::StrCat("/proc/", child, "/ns/pid"),
+        absl::StrCat("/proc/", child, "/task/", child, "/ns/pid"),
+    };
+    struct stat st;
+    ASSERT_THAT(stat(paths[0].c_str(), &st), SyscallSucceeds());
+    id.ino = st.st_ino;
+    id.link = absl::StrCat("pid:[", id.ino, "]");
+    EXPECT_NE(id.ino, self_st.st_ino);
+    for (const std::string& path : paths) {
+      SCOPED_TRACE(path);
+      EXPECT_THAT(ReadLink(path), IsPosixErrorOkAndHolds(id.link));
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_ino, id.ino);
+      const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+      ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_ino, id.ino);
+    }
+    FileDescriptor held;
+    if (hold_namespace_fd) {
+      held = ASSERT_NO_ERRNO_AND_VALUE(Open(paths[0], O_RDONLY));
+    }
+
+    // Let the readers resolve the links a few times before the child exits.
+    const uint64_t warm =
+        attempts.load(std::memory_order_relaxed) + kWarmupAttempts;
+    current.store(&id);
+    while (attempts.load(std::memory_order_relaxed) < warm) {
+      sched_yield();
+    }
+    ASSERT_THAT(WriteFd(go_write.get(), &c, 1), SyscallSucceedsWithValue(1));
+    siginfo_t info;
+    ASSERT_THAT(RetryEINTR(waitid)(P_PID, child, &info, WEXITED | WNOWAIT),
+                SyscallSucceeds());
+    stop_resolving();
+    if (hold_namespace_fd) {
+      ASSERT_THAT(fstat(held.get(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_ino, id.ino);
+    }
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                SyscallSucceedsWithValue(child));
+    reap_child.Release();
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+    if (hold_namespace_fd) {
+      ASSERT_THAT(fstat(held.get(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_ino, id.ino);
+    }
+  }
+
+  stop_readers.Release()();
+  reader1.Join();
+  reader2.Join();
+  reader3.Join();
+  reader4.Join();
+  absl::MutexLock lock(mu);
+  EXPECT_EQ(first_failure, "");
+}
+
+// Leaves unreaped children behind, so that reparenting them prolongs the exit
+// after the thread group has dropped its namespace reference.
+void ZombieParentInit(int ready_fd, int go_fd) {
+  constexpr int kZombies = 100;
+  for (int i = 0; i < kZombies; ++i) {
+    const pid_t zombie = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    if (zombie == 0) {
+      _exit(0);
+    }
+    TEST_PCHECK(zombie > 0);
+    siginfo_t info;
+    TEST_PCHECK(RetryEINTR(waitid)(P_PID, zombie, &info, WEXITED | WNOWAIT) ==
+                0);
+  }
+  char c = 0;
+  TEST_PCHECK(WriteFd(ready_fd, &c, 1) == 1);
+  TEST_PCHECK(ReadFd(go_fd, &c, 1) == 1);
+  _exit(0);
+}
+
+struct RobustFutex {
+  struct robust_list list;
+  uint32_t futex;
+};
+
+// Calls exit_group from the leader with a full robust futex list, so that an
+// idle thread drops the thread group's namespace reference while the leader
+// is still walking the list.
+void MultithreadedInit(int ready_fd, int go_fd) {
+  constexpr int kThreads = 4;
+  constexpr size_t kStackSize = 64 << 10;
+  alignas(16) static char stacks[kThreads][kStackSize];
+  sigset_t mask;
+  TEST_PCHECK(sigfillset(&mask) == 0);
+  for (int i = 0; i < kThreads; ++i) {
+    TEST_PCHECK(clone(
+                    +[](void* arg) {
+                      const sigset_t* mask = static_cast<const sigset_t*>(arg);
+                      for (;;) {
+                        sigsuspend(mask);
+                      }
+                      return 0;
+                    },
+                    stacks[i] + kStackSize,
+                    CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                        CLONE_THREAD | CLONE_SYSVSEM,
+                    &mask) > 0);
+  }
+  // This task is PID 1 in its namespace, so it owns every futex in the list.
+  static RobustFutex futexes[ROBUST_LIST_LIMIT - 1];
+  static struct robust_list_head head;
+  head.list.next = &futexes[0].list;
+  for (size_t i = 0; i < std::size(futexes); ++i) {
+    futexes[i].list.next =
+        i + 1 < std::size(futexes) ? &futexes[i + 1].list : &head.list;
+    futexes[i].futex = 1 | FUTEX_WAITERS;
+  }
+  head.futex_offset = offsetof(RobustFutex, futex);
+  head.list_op_pending = nullptr;
+  TEST_PCHECK(syscall(SYS_set_robust_list, &head, sizeof(head)) == 0);
+
+  char c = 0;
+  TEST_PCHECK(WriteFd(ready_fd, &c, 1) == 1);
+  TEST_PCHECK(ReadFd(go_fd, &c, 1) == 1);
+  syscall(SYS_exit_group, 0);
+}
+
+TEST(ProcPidSymlink, PIDNamespaceOfExitingInit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ResolvePIDNamespaceLinksDuringInitExit(ZombieParentInit,
+                                         /*hold_namespace_fd=*/false);
+}
+
+TEST(ProcPidSymlink, PIDNamespaceOfExitingMultithreadedInit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ResolvePIDNamespaceLinksDuringInitExit(MultithreadedInit,
+                                         /*hold_namespace_fd=*/false);
+}
+
+// An open /proc/[pid]/ns/pid file keeps the PID namespace of an exiting init
+// alive.
+TEST(ProcPidSymlink, PIDNamespaceOfExitingMultithreadedInitHeldOpen) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ResolvePIDNamespaceLinksDuringInitExit(MultithreadedInit,
+                                         /*hold_namespace_fd=*/true);
 }
 
 // /proc/PID/exe points to the correct binary.
