@@ -3755,9 +3755,12 @@ func interfaceIoctl(ctx context.Context, stk inet.Stack, arg int, ifr *linux.IFR
 			if addr.Family != linux.AF_INET {
 				continue
 			}
+			clear(ifr.Data[:linux.SockAddrInetSize])
+			hostarch.ByteOrder.PutUint16(ifr.Data[:2], linux.AF_INET)
 			copy(ifr.Data[4:8], addr.Addr)
-			break
+			return nil
 		}
+		return syserr.ErrAddressNotAvailable
 
 	case linux.SIOCGIFMETRIC:
 		// Gets the metric of the device. As per netdevice(7), this
